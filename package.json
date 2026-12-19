@@ -5,6 +5,9 @@
   "license": "UNLICENSED",
   "private": true,
   "main": "server.js",
+  "engines": {
+    "node": "24.x"
+  },
   "scripts": {
 	"start": "node server"
   },
@@ -17,8 +20,7 @@
     "ejs": "^3.1.7",
     "express": "^4.15.3",
     "express-sslify": "^1.2.0",
-    "mongodb": "^6.3.0",
-    "bson": "^6.2.0",
+    "mongodb": "^7.10.1",
     "rss": "^1.2.2",
     "axios": "^1.6.7",
     "@aws-sdk/lib-dynamodb": "^3.53.0",

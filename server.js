@@ -11,7 +11,7 @@ var RSS = require('rss');
 var pool = require('./public/pool.js');
 var schlaunquer = require('./public/schlaunquer.js');
 var adminB = require('./public/adminB.js');
-var BSON = require('bson').BSON;
+var BSON = require('mongodb').BSON;
 var randomBytes = require('crypto').randomBytes;
 
 // dev has to be opted INTO explicitly. if this is ever read the wrong way round,
@@ -36,7 +36,7 @@ if (devMode) {
 
 //connect mongoDB
 var dbURI = process.env.MONGO_DB_KEY || 'mongodb://mongo:27017/schlaugh';
-var certPath = path.join(__dirname, './public/mongodb-cert.crt');
+var certPath = path.join(__dirname, './mongodb-cert.crt');
 if (process.env.MONGO_DB_KEY) {
   dbURI += `&tlsCAFile=${certPath}`;
 }
@@ -530,7 +530,12 @@ var getPayload = function (req, res, callback) {
 var getSettings = function (req, res, callback) {
   if (!req.session.user) {return callback({user:false, settings:null});}
   var errMsg = "unable to access user settings<br><br>";
-  readCurrentUser(req, res, errMsg, {list:['settings']}, function (user) {
+  readUser(req, res, errMsg, req.session.user._id, {list:['settings']}, function (user) {
+    // A valid session can outlive its account. Database errors bypass this callback.
+    if (user === null) {
+      req.session = null;
+      return callback({user:false, settings:null});
+    }
     var settings = {};
     settings.colors = user.settings.colors;
     settings.font = user.settings.font;
