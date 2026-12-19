@@ -65,11 +65,16 @@ var sessionKey = ['SECRETSECRETIVEGOTTASECRET'];
 if (process.env.COOKIE_SESSION_KEY) {
   sessionKey = [process.env.COOKIE_SESSION_KEY];
 }
+var dayMs = 86400000;
+var idleLimit = 30 * dayMs;
+var lifetime = 365 * dayMs;
+// Old signed cookies had no timestamps. Never let replay restart this grace period.
+var legacyDeadline = Date.parse('2027-01-18T00:00:00Z');
 // Configure cookie-session middleware
 app.use(session({
   name: 'session',
   keys: sessionKey,
-  maxAge: 90 * 24 * 60 * 60 * 1000, // (90 days?)
+  maxAge: idleLimit,
   httpOnly: true,
   sameSite: 'lax',
   secure: !devMode,
@@ -80,6 +85,62 @@ app.use(session({
 // hack to make it not enforce https on localDev
 if (!devMode) {
   app.use(enforce.HTTPS({ trustProtoHeader: true }));
+}
+
+function startSession(req, id, version = 0) {
+  const now = Date.now();
+  req.sessionOptions.maxAge = idleLimit;
+  delete req.sessionOptions.expires;
+  req.session = {user: {_id: id}, version, started: now, lastSeen: now};
+}
+
+// Validate before any dynamic route uses the signed identity, including API calls.
+app.use(function validateSession(req, res, next) {
+  const current = req.session;
+  if (!current.user) return next();
+  const now = Date.now();
+  const legacy = current.started === undefined && current.lastSeen === undefined && current.version === undefined;
+  function expire() {
+    // Keep an anonymous session object available to downstream handlers.
+    req.session = {user:null};
+    req.sessionOptions.maxAge = null;
+    req.sessionOptions.expires = new Date(1);
+    return next();
+  }
+  if (!ObjectId.isValid(current.user._id)) return expire();
+  if (!legacy && (!Number.isSafeInteger(current.started) || !Number.isSafeInteger(current.lastSeen))) return expire();
+  const deadline = legacy ? legacyDeadline : Math.min(current.started + lifetime, current.lastSeen + idleLimit);
+  if (now >= deadline) return expire();
+  // Polls never renew cookies. Check revocation only when delivering a post.
+  if (req.method === 'POST' && /^\/~pingPong\/?$/i.test(req.path)) {
+    res.locals.poll = {version: legacy ? 0 : current.version, deadline};
+    return next();
+  }
+
+  db.collection('users').findOne({_id:new ObjectId(current.user._id)}, {projection:{sessionVersion:1}})
+    .then(user => {
+      if (!user || (user.sessionVersion ?? 0) !== (legacy ? 0 : current.version)) return expire();
+      if (legacy) startSession(req, current.user._id);
+      else {
+        current.lastSeen = now;
+        req.sessionOptions.maxAge = Math.min(idleLimit, current.started + lifetime - now);
+      }
+      next();
+    }, () => res.status(503).send('Unable to check your session. Please try again.'));
+});
+
+// Change credentials and revoke old cookies in the same atomic database write.
+function revokeSessions(req, res, id, changes, callback, oldPasswordHash) {
+  const filter = {_id: new ObjectId(id)};
+  if (oldPasswordHash !== undefined) filter.password = oldPasswordHash;
+  const update = {$inc:{sessionVersion:1}};
+  if (changes) update.$set = changes;
+  db.collection('users').findOneAndUpdate(filter, update, {
+    returnDocument:'after', projection:{sessionVersion:1}
+  }).then(user => {
+    if (!user) return res.send({error:'Account changed. Please sign in again.'});
+    callback(user.sessionVersion);
+  }, () => res.send({error:'Unable to update account sessions. Please try again.'}));
 }
 
 // Resend email config
@@ -2180,8 +2241,12 @@ app.get('/~following', function (req, res) {
 
 
 var sessions = {}
+const pollSignedOut = {error:"you've been signed out. copy any unsaved writing before refreshing to sign in again."};
 // check for pendingPost changes and openEditors
 app.post('/~pingPong', function(req, res) {
+  if (!req.session.user) {
+    return res.send(pollSignedOut);
+  }
   var errMsg = "failure to check for pendingPost update<br><br>";
   if (!req.body || !req.body.key) {return sendError(req, res, errMsg+"malformed request 117");}
   idScreen(req, res, errMsg, function (userID) {
@@ -2242,6 +2307,7 @@ app.post('/~postEditorOpen', function(req, res) {
 });
 
 var pongAllClients = function (userID, activeKey, post) {
+  const deliveries = [];
   var openEditorCount = clearGarbageAndCountEditors(userID);
   for (var key in sessions[userID]) {
     if (sessions[userID].hasOwnProperty(key)) {
@@ -2255,10 +2321,30 @@ var pongAllClients = function (userID, activeKey, post) {
         if (openEditorCount > 1 || (openEditorCount === 1 && !sessions[userID][key].isEditorOpen)) {
           editorOpenElsewhere = true
         }
-        sessions[userID][key].response.send({key:key, editorOpenElsewhere:editorOpenElsewhere, post:includePost, submittedHere:submittedHere});
+        const response = sessions[userID][key].response;
+        // Claim this exact response before awaiting MongoDB. A new poll can reuse the key.
+        delete sessions[userID][key].response;
+        const message = {key, editorOpenElsewhere, post:includePost, submittedHere};
+        if (includePost === undefined) response.send(message);
+        else deliveries.push({response, message});
       }
     }
   }
+  if (!deliveries.length) return;
+  // One fresh lookup for all waiting tabs, including notifications of a deletion.
+  db.collection('users').findOne({_id:new ObjectId(userID)}, {projection:{sessionVersion:1}})
+    .then(user => {
+      for (const {response, message} of deliveries) {
+        if (response.destroyed || response.headersSent) continue;
+        const poll = response.locals.poll;
+        const valid = user && poll && poll.version === (user.sessionVersion ?? 0) && Date.now() < poll.deadline;
+        response.send(valid ? message : pollSignedOut);
+      }
+    }, () => {
+      for (const {response} of deliveries) {
+        if (!response.destroyed && !response.headersSent) response.send({error:'Unable to sync your post. Please refresh after saving your work.'});
+      }
+    });
 }
 
 var pongOnPostSubmit = function (userID, activeKey, post) {
@@ -3042,7 +3128,7 @@ app.post('/register', function(req, res) {
             writeToUser(req, res, errMsg, setValue, function () {
               incrementStat("signUps");
               // "sign in" the user
-              req.session.user = { _id: newID };
+              startSession(req, newID);
               return res.send({error:false, needKeys:true, newUser: true,
                 message: `welcome to schlaugh!<br><br>i'll be your staff. Can i get you started with something to drink?<br><br>this thing you're reading right now is a private message. Like everything else on schlaugh, messages are only sent at the schlaupdate. So don't sweat hitting that "save message" button! If you change your mind you have until the end of the day to edit it<br><br>please don't hesitate to ask any questions, that's what i'm here for. if anything at all is even slightly confusing to you, you're doing me a huge favor by letting me know so that i can fix it for everyone else too. You can find the site FAQ <a href="https://www.schlaugh.com/~">here</a><br><br>may i ask what brought you here today? How did you hear about schlaugh?<br><br>i'd prefer you communicate by messaging me right here, but if need be, you can also reach me at "staff@schlaugh.com"<br><br>&lt;3`,
               });
@@ -3094,7 +3180,7 @@ app.post('/login', function(req, res) {
   }
   getUserIdFromName(req, res, errMsg, req.body.username, function (userID) {
     if (!userID) {return failed();}
-    readUser(req, res, errMsg, userID, {list:['password',]}, function(user) {
+    readUser(req, res, errMsg, userID, {list:['password','sessionVersion']}, function(user) {
       if (!user) {return failed();}
       // Match Password
       bcrypt.compare(req.body.password, user.password, function(err, isMatch) {
@@ -3104,14 +3190,14 @@ app.post('/login', function(req, res) {
             // then this (should be)is a password check to unlock an inbox
             if (String(req.session.user._id) !== String(user._id)) {
               // valid username and pass, but for a different user than currently logged in
-              req.session.user = { _id: getObjId(user._id) };
+              startSession(req, user._id, user.sessionVersion);
               // switcheroo
               return res.send({switcheroo:true});
             } else {
               return res.send({error:false});
             }
           } else { // this is an actual login
-            req.session.user = { _id: getObjId(user._id) };
+            startSession(req, user._id, user.sessionVersion);
             if (!req.body.fromPopUp) {        // is this NOT a login from the popup prompt?
               incrementStat("logIns");
             }
@@ -3191,8 +3277,16 @@ app.post('/keys', function(req, res) {
 
 // logout
 app.post('/~logout', function(req, res) {
-  req.session.user = null;
+  req.session = null;
   res.send({error: false});
+});
+
+app.post('/~logoutAll', function(req, res) {
+  if (!req.session.user) return res.send({error:'Please sign in again.'});
+  revokeSessions(req, res, req.session.user._id, null, function () {
+    req.session = null;
+    res.send({error:false});
+  });
 });
 
 // change user name
@@ -3313,12 +3407,12 @@ app.post('/changePasswordFin', function (req, res) {
         bcrypt.hash(req.body.newPass, 10, function(err, passHash) {
           if (err) {return sendError(req, res, err);}
           else {
-            user.password = passHash;
-            if (!user.inbox) {user.inbox = {}}
-            user.inbox.threads = req.body.newThreads;
-            user.keyPublic = req.body.newKeys.pubKey;
-            user.keyPrivate = req.body.newKeys.privKey;
-            writeToUser(req, res, errMsg, user, function () { return res.send({error: false}); });
+            const changes = {password:passHash, keyPublic:req.body.newKeys.pubKey,
+              keyPrivate:req.body.newKeys.privKey, 'inbox.threads':req.body.newThreads};
+            revokeSessions(req, res, user._id, changes, function(version) {
+              startSession(req, user._id, version);
+              res.send({error:false});
+            }, user.password);
           }
         });
       }
@@ -3442,9 +3536,8 @@ app.post('/resetNameCheck', function (req, res) {
 
                     // keys are tied to pass, clear keys, new keys created on sign in
 
-                    var userObj = {password: passHash, keyPublic:null, keyPrivate:null, _id:userID}
-
-                    writeToUser(req, res, errMsg, userObj, function () {
+                    var userObj = {password: passHash, keyPublic:null, keyPrivate:null};
+                    revokeSessions(req, res, userID, userObj, function () {
                       dbDeleteByID(req, res, errMsg, 'resetCodes', code._id, function () {
                         return res.send({error: false, victory:true});
                       });

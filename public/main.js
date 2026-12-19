@@ -761,6 +761,17 @@ var loading = function (stop, keepBacking) {
   }
 }
 
+var signOutEverywhere = function() {
+  verify("sign out on every device, including this one?<br>(careful, you will lose unsaved drafts)",
+    null, null, function (confirmed) {
+      if (!confirmed) return;
+      ajaxCall('/~logoutAll', 'POST', {}, function () {
+        glo.openEditors = false;
+        location.reload();
+      });
+    });
+}
+
 var signOut = function() {
   if (isAnEditorOpen()) {
     verify(`hold up partner, seems ye've left an editor open, potentially with some unsaved text. Are you sure you'd like to sign out and lose those changes?`, 'YES! BURN IT', 'well, no', function (resp) {
@@ -7007,7 +7018,7 @@ var changePassword = function () {
 var makePassFinCall = function (newData) {
   ajaxCall('/changePasswordFin', 'POST', newData, function(json) {
     if (json.noMatch) {return uiAlert("incorrect current password");}
-    uiAlert('your password has been changed<br><br>schlaugh will now reload' ,"huzzah", function () {
+    uiAlert('your password has been changed and all other devices have been signed out<br><br>schlaugh will now reload' ,"huzzah", function () {
       location.reload();
     });
   });
