@@ -54,8 +54,98 @@ async function page(cookie, expected) {
   return result.cookie;
 }
 
+// Load the same browser bundle and password-change handler as the settings page.
+async function testPasswordChange(cookie, _id) {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const browser = {crypto, console, TextEncoder, TextDecoder, setTimeout, clearTimeout,
+    Uint8Array, ArrayBuffer, atob, btoa, navigator:{userAgent:'test'}, addEventListener() {},
+    document:{getElementById:()=>({})}};
+  browser.window = browser.self = browser;
+  for (const name of ['openpgp.min','pool','main']) {
+    vm.runInNewContext(fs.readFileSync(require.resolve('../public/'+name+'.js'),'utf8'),browser);
+  }
+  const pgp = browser.openpgp;
+  const generate = passphrase => pgp.generateKey({userIds:[{name:'test',email:'test@example.com'}],
+    curve:'curve25519', passphrase});
+  // OpenPGP 3 checks instanceof Array, so use the bundle's own key arrays.
+  const read = text => pgp.key.readArmored(text).keys;
+  const encrypt = async (data, keys) => (await pgp.encrypt({data, publicKeys:read(keys.publicKeyArmored)})).data;
+  async function decrypt(body, armored, pass) {
+    const privateKeys = read(armored);
+    assert(await privateKeys[0].decrypt(pass));
+    return (await pgp.decrypt({message:pgp.message.readArmored(body), privateKeys})).data;
+  }
+
+  // Reproduce the previous password change, including a message re-encrypted
+  // under a replacement pair and an older unreadable message left in place.
+  const original = await generate('original');
+  const oldBody = await encrypt('before rotation', original);
+  const current = await generate(account.password);
+  const rotated = await encrypt(await decrypt(oldBody, original.privateKeyArmored, 'original'), current);
+  const users = db.collection('users');
+  await users.updateOne({_id}, {$set:{keyPrivate:current.privateKeyArmored, keyPublic:current.publicKeyArmored,
+    'inbox.threads.peer':{thread:[{body:rotated},{body:oldBody}], unread:true}}});
+  await assert.rejects(browser.rewrapPrivateKey(current.privateKeyArmored,'wrong','unused'));
+  await assert.rejects(browser.rewrapPrivateKey('invalid key',account.password,'unused'));
+
+  let oldPass = account.password;
+  let changed;
+  for (const newPass of ['another-password','final-password']) {
+    const start = await request('/changePasswordStart', cookie, {oldPass,newPass});
+    assert.deepEqual(Object.keys(start.json).sort(), ['error','key']);
+    if (!changed) {
+      const body = await encrypt('arrived during change', current);
+      await users.updateOne({_id}, {$push:{'inbox.threads.peer.thread':{body}}});
+    }
+    const before = await users.findOne({_id});
+    const newPrivateKey = await browser.rewrapPrivateKey(start.json.key,oldPass,newPass);
+    const wrong = await request('/changePasswordFin', cookie, {oldPass:'wrong',newPass,newPrivateKey});
+    assert.equal(wrong.json.noMatch,true);
+    await assert.rejects(request('/changePasswordFin',cookie,{
+      oldPass,newPass,newKeys:{pubKey:'obsolete',privKey:'obsolete'},newThreads:{}
+    }), /refresh/);
+    assert.deepEqual(await users.findOne({_id}),before);
+    changed = await request('/changePasswordFin', cookie, {oldPass,newPass,newPrivateKey});
+    // A stale initialization request must preserve the newly protected key.
+    await request('/keys', changed.cookie, {pubKey:current.publicKeyArmored,privKey:before.keyPrivate});
+    const after = await users.findOne({_id});
+    assert.deepEqual(after.inbox,before.inbox);
+    assert.equal(after.keyPublic,current.publicKeyArmored);
+    assert.equal(after.sessionVersion,(before.sessionVersion ?? 0)+1);
+    await assert.rejects(read(after.keyPrivate)[0].decrypt(oldPass));
+    const messages = after.inbox.threads.peer.thread;
+    assert.equal(await decrypt(messages[0].body,after.keyPrivate,newPass),'before rotation');
+    assert.equal(await decrypt(messages[2].body,after.keyPrivate,newPass),'arrived during change');
+    await page(cookie,false);
+    cookie = changed.cookie;
+    oldPass = newPass;
+  }
+  console.log('Passed legacy inbox, concurrent delivery and repeated key re-protection checks');
+  return changed;
+}
+
+async function testPostFormat() {
+  const url = 'http://127.0.0.1:' + server.address().port + '/~logout';
+  async function check(type, body, expected) {
+    const response = await fetch(url, {method:'POST', headers:type ? {'Content-Type':type} : {}, body});
+    await response.text();
+    assert.equal(response.status, expected);
+  }
+  await check('application/x-www-form-urlencoded', 'a=b', 415);
+  await check('text/plain', '{}', 415);
+  await check(null, Buffer.from('{}'), 415);
+  await check('application/json', '{', 400);
+  await check('application/json', '[]', 200);
+  const maxBody = JSON.stringify({x:'a'.repeat(256*1024-8)});
+  await check('application/json; charset=utf-8', maxBody, 200);
+  await check('application/json', maxBody+' ', 413);
+  console.log('Passed POST content type and size checks');
+}
+
 async function run() {
   await client.connect();
+  await testPostFormat();
   // Avoid concurrent first-use creation of the unrelated daily stats record.
   await db.collection('dbStats').insertOne({_id:require('../public/pool').getCurDate()});
   await page('', false);
@@ -110,15 +200,12 @@ async function run() {
   await page(rolling, false);
   now = initial + 1000;
   console.log('Passed idle, rolling, absolute, background polling and legacy migration checks');
-  const changed = await request('/changePasswordFin', first, {
-    oldPass:account.password, newPass:'another-password', newThreads:{},
-    newKeys:{pubKey:'test',privKey:'test'}
-  });
+  const changed = await testPasswordChange(first, user._id);
   await page(first, false);
   await page(otherLogin, false);
   await page(legacy, false);
   await page(changed.cookie, true);
-  account.password = 'another-password';
+  account.password = 'final-password';
   const other = (await request('/login', '', account)).cookie;
   await page(other, true);
   function poll(cookie, key) {

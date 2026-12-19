@@ -850,6 +850,8 @@ var ajaxCall = function(url, method, data, callback, shushError) {
         json = JSON.parse(json);
         if (json.error) {uiAlert(json.error);}
         else {if (callback) {callback(json);}}
+      } else if (this.status === 413 && !shushError) {
+        uiAlert("this request was too large to save (256 KiB limit). please copy any unsaved writing before shortening it and trying again.");
       } else {
         if (!shushError) {
           uiAlert("error, sorry!<br><br>unethical response from server, please show this to staff<br><br>"+url+"<br>"+this.statusText+"<br>"+this.responseText)
@@ -3491,8 +3493,8 @@ var createPrivateButton = function (parentElem, postData, prevButtonElem) {
       newButt.disabled = false;
     }, 4000);
 
-    // tell the db
-    ajaxCall('/makePostPrivate', 'POST', {postData:postData,}, function(json) {
+    const visibility = {post_id:postData.post_id, date:postData.date, private:postData.private};
+    ajaxCall('/makePostPrivate', 'POST', {postData:visibility}, function(json) {
       var text = `post is now private<button onclick="privatePostExplain()" class="special text-button">(?)</button>`
       if (alreadyPrivate) {
         text = `post is now public`
@@ -3797,7 +3799,7 @@ var deletePost = function (post) {
     verify('YOU SURE???', 'YES!', '...no', function (resp) {
       if (!resp) {return}
       loading();
-      ajaxCall('/deleteOldPost', 'POST', post, function(json) {
+      ajaxCall('/deleteOldPost', 'POST', {post_id:post.post_id, date:post.date}, function(json) {
         loading(true);
         glo.postStash[post.post_id] = undefined;
         fetchPosts(true);
@@ -6928,6 +6930,28 @@ var verifyEmail = function () {
   });
 }
 
+// Only the protection on the existing private key changes. Check the serialized
+// result before submitting it so an unsuccessful conversion leaves the account intact.
+var rewrapPrivateKey = async function (armored, oldPass, newPass) {
+  function readKey(text) {
+    const result = openpgp.key.readArmored(text);
+    if (result.err || result.keys.length !== 1 || !result.keys[0].isPrivate()) {
+      throw new Error("invalid private key");
+    }
+    return result.keys[0];
+  }
+  const key = readKey(armored);
+  const publicKey = key.toPublic().armor();
+  if (!await key.decrypt(oldPass)) throw new Error("unable to unlock key");
+  await key.encrypt(newPass);
+  const updated = key.armor();
+  const check = readKey(updated);
+  if (check.toPublic().armor() !== publicKey || !await check.decrypt(newPass)) {
+    throw new Error("unable to verify key");
+  }
+  return updated;
+}
+
 var changePassword = function () {
   if ($("password-change0").value === "" || $("password-change1").value === "" || $("password-change2").value === "") {
     uiAlert("empty field");
@@ -6943,72 +6967,14 @@ var changePassword = function () {
           oldPass: $("password-change0").value,
           newPass: $("password-change1").value,
         }
-        ajaxCall('/changePasswordStart', 'POST', data, function(json) {
-          if (json.noMatch) {
-            return uiAlert("incorrect current password");
+        ajaxCall('/changePasswordStart', 'POST', data, async function(json) {
+          if (json.noMatch) return uiAlert("incorrect current password");
+          try {
+            data.newPrivateKey = await rewrapPrivateKey(json.key, data.oldPass, data.newPass);
+          } catch (err) {
+            return uiAlert("couldn't update your inbox key. your password is unchanged. please contact staff.");
           }
-          else {
-            makeKeys(data.newPass, function (newKeys) {
-              var newData = {
-                oldPass: data.oldPass,
-                newPass: data.newPass,
-                newKeys: newKeys,
-              }
-              var oldKey = decryptPrivKey(data.oldPass, json.key);
-              // each thread
-              var threadCount = 0;
-              for (var i in json.threads) {
-                if (json.threads.hasOwnProperty(i) && json.threads[i].thread.length > 0) {
-                  threadCount++;
-                }
-              }
-              if (threadCount === 0) {
-                newData.newThreads = {}
-                return makePassFinCall(newData);
-              } else {
-                var msgCount = {};
-                for (var i in json.threads) {
-                  if (json.threads.hasOwnProperty(i) && json.threads[i].thread.length > 0) {
-                    // each message
-                    msgCount[i] = json.threads[i].thread.length;
-                    for (var j = 0; j < json.threads[i].thread.length; j++) {
-                      (function (i,j) {
-                        decrypt(json.threads[i].thread[j].body, oldKey, function (text, err) {
-                          if (err) {
-                            // do nothing, just leave the bad text there
-                            msgCount[i]--;
-                            if (msgCount[i] === 0) {
-                              threadCount--;
-                              if (threadCount === 0) {
-                                newData.newThreads = json.threads;
-                                return makePassFinCall(newData);
-                              }
-                            }
-                          } else {
-                            //re-encrypt
-                            openpgp.encrypt({
-                              data: text,
-                              publicKeys: openpgp.key.readArmored(newKeys.pubKey).keys,
-                            }).then(function(encryptedMessage) {
-                              json.threads[i].thread[j].body = encryptedMessage.data;
-                              msgCount[i]--;
-                              if (msgCount[i] === 0) {
-                                threadCount--;
-                                if (threadCount === 0) {
-                                  newData.newThreads = json.threads;
-                                  return makePassFinCall(newData);
-                                }
-                              }
-                            });
-                          }
-                        });
-                      })(i,j);
-                    }
-                  }
-                }
-              }
-            });
-          }
+          makePassFinCall(data);
         });
       }
     });

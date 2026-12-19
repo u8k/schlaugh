@@ -49,9 +49,23 @@ var app = express();
 app.set('views', path.join(__dirname, 'views'));
 app.set('view engine', 'ejs');
 
-// Body Parser Middleware
-app.use(bodyParser.urlencoded({ limit: '5mb', extended: true }));
-app.use(bodyParser.json({limit: '5mb'}));
+// All POSTs use JSON, including requests with an empty object.
+app.use(function (req, res, next) {
+  if (req.method === 'POST' && !req.is('application/json')) {
+    return res.status(415).json({error:'Expected application/json.'});
+  }
+  next();
+});
+app.use(bodyParser.json({limit:'256kb'}));
+app.use(function (err, req, res, next) {
+  if (err.type === 'entity.too.large') {
+    return res.status(413).json({error:'Request exceeds 256 KiB.'});
+  }
+  if (err.type === 'entity.parse.failed') {
+    return res.status(400).json({error:'Invalid JSON.'});
+  }
+  next(err);
+});
 
 // Set Public Folder
 app.use(express.static(path.join(__dirname, 'public')));
@@ -562,7 +576,8 @@ var getPayload = function (req, res, callback) {
         var threads = [];
         var bump = bumpThreadList(user.inbox);
         if (bump) {
-          writeToUser(req, null, errMsg, user);
+          // A concurrent password change may have replaced the private key.
+          writeToUser(req, null, errMsg, {_id:user._id, inbox:user.inbox});
         }
         var list = user.inbox.list;
         //reverse thread order so as to send a list ordered newest to oldest
@@ -3242,6 +3257,13 @@ app.post('/keys', function(req, res) {
     if (!user.keyPublic && !user.keyPrivate) {
       user.keyPublic = req.body.pubKey;
       user.keyPrivate = req.body.privKey;
+    } else {
+      // Never write a previously read key back when updating the welcome thread.
+      if (!req.body.newUserMessage) {
+        return getPayload(req, res, payload => res.send({error:false, payload}));
+      }
+      delete user.keyPublic;
+      delete user.keyPrivate;
     }
     if (req.body.newUserMessage) {    // new user, send welcome message
       getUserIdFromName(req, res, errMsg, "staff", function (staffID) {
@@ -3302,6 +3324,7 @@ app.post('/changeUsername', function (req, res) {
       if (user.settings && user.settings.dateOfPreviousNameChange === pool.getCurDate()) {
         return res.send({error:"seems you've already changed your name today...i think once a day is enough, try again tomorrow"});
       } else {
+        delete user.password; // Used for verification only.
         getUserIdFromName(req, res, errMsg, req.body.newName, function (otherUserID) {
           if (otherUserID && String(otherUserID) !== String(user._id)) {return res.send({error: "we regret to inform you that this username is already taken"});}
           //
@@ -3358,8 +3381,7 @@ app.post('/changeEmail', function (req, res) {
       bcrypt.hash(req.body.email, 10, function(err, emailHash) {
         if (err) {return sendError(req, res, errMsg+err);}
         else {
-          user.email = emailHash;
-          writeToUser(req, res, errMsg, user, function () {
+          writeToUser(req, res, errMsg, {_id:user._id, email:emailHash}, function () {
             return res.send({error: false, email: req.body.email});
           });
         }
@@ -3371,9 +3393,12 @@ app.post('/changeEmail', function (req, res) {
 // change user password
 app.post('/changePasswordStart', function (req, res) {
   var errMsg = "password change error1<br><br>";
-  if (!req.body.oldPass || !req.body.newPass) {return sendError(req, res, errMsg+"malformed request")}
+  if (typeof req.body.oldPass !== 'string' || !req.body.oldPass ||
+      typeof req.body.newPass !== 'string' || !req.body.newPass) {
+    return res.send({error:"invalid password change request"});
+  }
 
-  readCurrentUser(req, res, errMsg, {list:['password','keyPublic','keyPrivate','inbox']}, function (user) {
+  readCurrentUser(req, res, errMsg, {list:['password','keyPublic','keyPrivate']}, function (user) {
     if (!user.keyPrivate || !user.keyPublic) {return sendError(req, res, "user has no keys???");}
     else {
       bcrypt.compare(req.body.oldPass, user.password, function(err, isMatch){
@@ -3383,8 +3408,7 @@ app.post('/changePasswordStart', function (req, res) {
           var y = pool.passwordValidate(req.body.newPass);
           if (y) {return res.send({error:y});}
           else {
-            if (!user.inbox) {user.inbox = {}}
-            return res.send({error: false, threads:user.inbox.threads, key:user.keyPrivate});
+            return res.send({error: false, key:user.keyPrivate});
           }
         }
       });
@@ -3392,12 +3416,21 @@ app.post('/changePasswordStart', function (req, res) {
   });
 });
 
-// swap in re-encrypted inbox and new keys
+// Change the passphrase on the existing private key. Leave all threads and the public key in place.
 app.post('/changePasswordFin', function (req, res) {
   var errMsg = "password change error2<br><br>";
-  if (!req.body.newKeys || !req.body.newPass || !req.body.newThreads || !req.body.oldPass) {return sendError(req, res, errMsg+"malformed request")}
+  if (req.body.newKeys || req.body.newThreads) {
+    return res.send({error:"please refresh the page before changing your password"});
+  }
+  const {oldPass, newPass, newPrivateKey} = req.body;
+  if (typeof oldPass !== 'string' || !oldPass || typeof newPass !== 'string' || !newPass ||
+      typeof newPrivateKey !== 'string' || !newPrivateKey.startsWith('-----BEGIN PGP PRIVATE KEY BLOCK-----') ||
+      !newPrivateKey.trimEnd().endsWith('-----END PGP PRIVATE KEY BLOCK-----')) {
+    return res.send({error:"invalid password change request"});
+  }
 
-  readCurrentUser(req, res, errMsg, {list:['password','keyPublic','keyPrivate','inbox']}, function (user) {
+  readCurrentUser(req, res, errMsg, {list:['password','keyPrivate','keyPublic']}, function (user) {
+    if (!user.keyPrivate || !user.keyPublic) return res.send({error:"missing inbox keys"});
     bcrypt.compare(req.body.oldPass, user.password, function (err, isMatch) {
       if (err) {return sendError(req, res, errMsg+err);}
       else if (!isMatch) {return res.send({error: false, noMatch:true});}
@@ -3407,8 +3440,7 @@ app.post('/changePasswordFin', function (req, res) {
         bcrypt.hash(req.body.newPass, 10, function(err, passHash) {
           if (err) {return sendError(req, res, err);}
           else {
-            const changes = {password:passHash, keyPublic:req.body.newKeys.pubKey,
-              keyPrivate:req.body.newKeys.privKey, 'inbox.threads':req.body.newThreads};
+            const changes = {password:passHash, keyPrivate:newPrivateKey};
             revokeSessions(req, res, user._id, changes, function(version) {
               startSession(req, user._id, version);
               res.send({error:false});
