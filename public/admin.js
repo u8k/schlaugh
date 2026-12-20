@@ -290,3 +290,32 @@ var getAllImgurURLs = function () {
     console.log(bigList);
   });
 }
+
+async function watchMessages(button) {
+  const input = document.getElementById('watch-message-id');
+  const status = document.getElementById('watch-message-status');
+  const userID = input.value.trim();
+  if (!userID) {
+    status.textContent = 'Enter a user ID.';
+    return;
+  }
+  button.disabled = true;
+  status.textContent = 'Saving…';
+  try {
+    const response = await fetch('/admin/watchMessages', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({userID})
+    });
+    if (!response.ok) throw new Error();
+    const result = await response.json();
+    if (result.error) {
+      status.textContent = result.error;
+      return;
+    }
+    status.textContent = result.username + (result.added ? ' added.' : ' is already on the list.');
+    if (input.value.trim() === userID) input.value = '';
+  } catch {
+    status.textContent = 'Could not save. Please try again.';
+  } finally {
+    button.disabled = false;
+  }
+}

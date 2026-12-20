@@ -12,7 +12,17 @@ const client = new MongoClient('mongodb://127.0.0.1:27017', {serverSelectionTime
 const db = client.db('session_test_' + randomUUID().replaceAll('-', ''));
 const env = process.env;
 delete env.MONGO_DB_KEY;
-delete env.RESEND_API_KEY;
+env.RESEND_API_KEY = 'test-only';
+const mail = [];
+let mailFailure;
+// Exercise the SDK's send path, but intercept the transport before any network I/O.
+require('resend').Resend.prototype.post = async function(path, payload) {
+  assert.equal(path,'/emails');
+  mail.push(payload);
+  if (mailFailure === 'throw') throw new Error('simulated outage');
+  if (mailFailure === 'reject') return {data:null,error:{message:'rejected'}};
+  return {data:{id:randomUUID()},error:null};
+};
 env.SCHLAUGH_DEV = 'true';
 env.COOKIE_SESSION_KEY = randomUUID();
 const listen = express.application.listen;
@@ -281,6 +291,82 @@ async function testConcurrentPrivacy(cookie, other, _id) {
   console.log('Passed concurrent privacy checks for drafts, scheduling and deletion');
 }
 
+async function testEmail(cookie, _id) {
+  const users = db.collection('users');
+  const email = 'test@example.com';
+  await users.updateOne({_id}, {$set:{email:bcrypt.hashSync(email,4)}});
+  const reset = () => request('/passResetRequest','',{username:account.username,email});
+  const codes = db.collection('resetCodes');
+  const count = await codes.countDocuments();
+  for (const failure of ['reject','throw']) {
+    mailFailure = failure;
+    await assert.rejects(reset(), /could not send recovery email/);
+    assert.equal(await codes.countDocuments(),count);
+  }
+  mailFailure = null;
+  await reset();
+  assert.equal(await codes.countDocuments(),count+1);
+
+  const pool = require('../public/pool');
+  const today = pool.getCurDate;
+  const date = today(-3);
+  const incoming = {date,inbound:true,body:'encrypted content'};
+  const thread = (...messages) => ({unread:true,thread:messages});
+  const {insertedId:admin} = await users.insertOne({username:'admin'});
+  await db.collection('userUrls').insertOne({_id:'admin',authorID:admin});
+  const {insertedIds:ids} = await users.insertMany([
+    {username:'staff', inbox:{threads:{a:thread(incoming),b:thread(incoming)}}},
+    {username:'other', inbox:{threads:{c:{unread:false,thread:[incoming]}}}},
+    {username:'quiet', inbox:{threads:{d:thread({...incoming,date:today()}, {...incoming,inbound:false}, {...incoming,date:today(-4)})}}},
+    {username:'empty'},
+    {username:'unwatched', inbox:{threads:{e:thread(incoming)}}}
+  ]);
+  const watch = userID => request('/admin/watchMessages',cookie,{userID});
+  const denied = await fetch('http://127.0.0.1:'+server.address().port+'/admin/watchMessages',{
+    method:'POST',headers:{cookie,'Content-Type':'application/json'},body:JSON.stringify({userID:ids[0]})
+  });
+  await denied.text();
+  assert.equal((await users.findOne({_id:admin})).messageWatchIDs,undefined);
+  await users.updateOne({_id},{$set:{isAdmin:true}});
+  assert.match((await request('/admin',cookie)).text,/watch-message-id/);
+  await assert.rejects(watch('bad'),/Invalid user ID/);
+  await assert.rejects(watch('000000000000000000000000'),/User not found/);
+  for (const i of [0,1,2,3]) assert.equal((await watch(ids[i])).json.added,true);
+  assert.equal((await watch(ids[0])).json.added,false);
+  assert.equal((await users.findOne({_id:admin})).messageWatchIDs.length,4);
+  const summaries = () => mail.filter(m => m.subject.startsWith('New schlaugh messages'));
+  try {
+    pool.getCurDate = (days=0) => today(days-3);
+    await Promise.all([request('/'),request('/'),request('/')]);
+    const stats = db.collection('stats');
+    for (let i=0; i<100; i++) {
+      if (summaries().length && await stats.findOne({_id:date,rawLoads:3})) break;
+      await new Promise(r => setTimeout(r,20));
+    }
+    assert.equal(summaries().length,1);
+    const [summary] = summaries();
+    assert.equal(summary.to,'staff@schlaugh.com');
+    assert.equal(summary.text,'New messages arrived for these accounts:\n\nother\nstaff');
+    assert.equal(summary.html,undefined);
+    assert.equal((await stats.findOne({_id:date})).rawLoads,3);
+
+    // Only the previously quiet account has an incoming message the next day.
+    pool.getCurDate = (days=0) => today(days-4);
+    mailFailure = 'reject';
+    await request('/');
+    const errors = db.collection('errorLogs');
+    const query = {error:'Message notification failed for '+today(-4)};
+    for (let i=0; i<100 && !await errors.findOne(query); i++) await new Promise(r => setTimeout(r,20));
+    assert(await errors.findOne(query));
+    assert.equal(summaries().length,2);
+    assert.equal(summaries()[1].text,'New messages arrived for these accounts:\n\nquiet');
+  } finally {
+    mailFailure = null;
+    pool.getCurDate = today;
+  }
+  console.log('Passed Resend failures, recovery, admin watch list and daily message summary checks');
+}
+
 async function run() {
   await client.connect();
   await testPostFormat();
@@ -402,6 +488,7 @@ async function run() {
   await page(beforeReset, false);
   const afterReset = (await request('/login', '', account)).cookie;
   await page(afterReset, true);
+  await testEmail(afterReset,user._id);
   await db.collection('users').deleteOne({_id:user._id});
   await page(afterReset, false);
   console.log('Passed password change, all-device logout and recovery checks');

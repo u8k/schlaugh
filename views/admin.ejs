@@ -26,6 +26,10 @@
     <br>
     <input id="get-user-by-id-input" type="text" placeholder="userID">
     <button type="button" name="button" onclick="getUser(true)">log user</button>
+    <br>
+    <input id="watch-message-id" type="text" placeholder="userID" aria-label="User ID for daily message notifications">
+    <button type="button" onclick="watchMessages(this)">add to daily message notifications</button>
+    <span id="watch-message-status" role="status"></span>
     <br><br>
     <input id="date-of-tags" type="text" placeholder="date">
     <button onclick="getTagsOfDate()">getTags</button>

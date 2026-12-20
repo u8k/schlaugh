@@ -159,20 +159,11 @@ function revokeSessions(req, res, id, changes, callback, oldPasswordHash) {
 
 // Resend email config
 var { Resend } = require("resend");
-var resend;
-if (process.env.RESEND_API_KEY) {
-  resend = new Resend(process.env.RESEND_API_KEY);
-  
-  function sendResendEmail(msg, callback) {
-    resend.emails.send({
-      to: msg.to,
-      from: msg.from,
-      subject: msg.subject,
-      html: msg.html,
-    })
-    .then(() => callback(null))
-    .catch((err) => callback(err));
-  }
+const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
+async function sendResendEmail(msg) {
+  if (!resend) throw new Error('Email is not configured');
+  const result = await resend.emails.send(msg);
+  if (result?.error || !result?.data?.id) throw new Error('Resend did not accept the email');
 }
 
 // sanitization for use in layout.ejs
@@ -649,48 +640,55 @@ var genID = function (req, res, errMsg, clctn, length, callback) {
   });
 }
 
-var createStat = function (date, callback) {
-  dbCreateOne(null, null, null, 'stats', {_id:date}, function () {
-    return callback();
-  });
-}
-var incrementStat = function (kind) {
-  var date = pool.getCurDate();
-  // does statBucket already exist for day?
-  dbReadOneByID(null, null, 'error incrementing stat<br><br>', 'stats', date, null, function (stat) {
-    if (!stat) {
-      createStat(date, function () {
-        updateStat(date, kind, 1);
-        
-        // send a weekly email to myself
-        var today = new Date();
-        var dayOfYear = Math.ceil((today - new Date(today.getFullYear(),0,1)) / 86400000);
-        if (dayOfYear % 7 === 0) {
-          var msg = {
-            to: "staff@schlaugh.com",
-            from: 'noreply@schlaugh.com',
-            subject: 'day '+dayOfYear,
-            html: `beep boop email is still working\n\n<3`,
-          };
-          sendResendEmail(msg, (error) => {
-            if (error) { sendError(null, null, "email server malapropriationologification"); }
-          });
-        }
-      });
-    } else if (stat.error) {
-      return;      
+const staffMail = {to:'staff@schlaugh.com', from:'noreply@schlaugh.com'};
 
-    } else {
-      var x = 1;
-      if (stat[kind]) {x = stat[kind] + 1;}
-      updateStat(date, kind, x);
-    }
+async function getAdminAccount() {
+  const ref = await db.collection('userUrls').findOne({_id:'admin'});
+  if (!ref) return null;
+  return db.collection('users').findOne({_id:getObjId(ref.authorID)}, {projection:{messageWatchIDs:1}});
+}
+
+async function notifyNewMessages(date) {
+  const admin = await getAdminAccount();
+  if (!admin?.messageWatchIDs?.length) return;
+  // Pending and unread flags change on login. Match the actual delivery day
+  // instead, and return only account names from MongoDB.
+  const accounts = await db.collection('users').aggregate([
+    {$match:{_id:{$in:admin.messageWatchIDs}}},
+    {$project:{username:1, threads:{$objectToArray:{$ifNull:['$inbox.threads',{}]}}}},
+    {$unwind:'$threads'},
+    {$match:{'threads.v.thread':{$elemMatch:{inbound:true, date}}}},
+    {$group:{_id:'$_id', username:{$first:'$username'}}},
+    {$sort:{username:1}},
+    {$project:{_id:0, username:1}}
+  ]).toArray();
+  if (!accounts.length) return;
+  await sendResendEmail({
+    ...staffMail,
+    subject:'New schlaugh messages for '+date,
+    text:'New messages arrived for these accounts:\n\n'+accounts.map(a => a.username).join('\n')
   });
 }
-var updateStat = function (date, kind, val) {
-  var obj = {};
-  obj[kind] = val;
-  dbWriteByID(null, null, "error updating stat: ", 'stats', date, obj, null);
+
+async function incrementStat(kind) {
+  const date = pool.getCurDate();
+  // Only the request that creates today's record runs the daily email checks.
+  try {
+    const result = await db.collection('stats').updateOne({_id:date}, {$inc:{[kind]:1}}, {upsert:true});
+    if (!result.upsertedCount) return;
+  } catch {
+    return sendError(null, null, 'Error incrementing daily stats');
+  }
+  notifyNewMessages(date).catch(() => sendError(null, null, 'Message notification failed for '+date));
+  const today = new Date();
+  const dayOfYear = Math.ceil((today - new Date(today.getFullYear(),0,1)) / 86400000);
+  if (dayOfYear % 7 === 0) {
+    sendResendEmail({
+      ...staffMail,
+      subject:'day '+dayOfYear,
+      html:'beep boop email is still working\n\n<3'
+    }).catch(() => sendError(null, null, 'Weekly email failed for '+date));
+  }
 }
 
 var createPost = function (req, res, errMsg, authorID, callback, date) {    //creates a postID and ref in the postDB
@@ -1649,6 +1647,25 @@ app.get('/admin', function(req, res) {
       ]
     );
     res.render('admin', { results:results });
+  });
+});
+
+app.post('/admin/watchMessages', function(req, res) {
+  adminGate(req, res, async function () {
+    const id = req.body?.userID;
+    if (typeof id !== 'string' || !ObjectId.isValid(id)) return res.send({error:'Invalid user ID'});
+    try {
+      const users = db.collection('users');
+      const target = await users.findOne({_id:getObjId(id)}, {projection:{username:1}});
+      if (!target) return res.send({error:'User not found'});
+      const admin = await getAdminAccount();
+      if (!admin) return res.send({error:'Admin account not found'});
+      const result = await users.updateOne({_id:admin._id}, {$addToSet:{messageWatchIDs:target._id}});
+      if (!result.matchedCount) return res.send({error:'Admin account not found'});
+      res.send({username:target.username, added:!!result.modifiedCount});
+    } catch {
+      sendError(req, res, 'Could not update the message notification list');
+    }
   });
 });
 
@@ -3483,24 +3500,18 @@ app.post('/passResetRequest', function (req, res) {
                   subject: 'schlaugh account recovery',
                   html: `<a href="https://www.schlaugh.com/~recovery/`+codeID+`">click here to reset your schlaugh password</a><br><br>or paste the following link into your browser: schlaugh.com/~recovery/`+codeID+`<br><br>If you did not request a password reset for your schlaugh account, then kindly do nothing at all and the reset link will shortly be deactivated.<br><br>please do not reply to this email, or otherwise allow anyone to see its contents, as the reset link is a powerful secret. But if you need additional assistance accessing your account please do contact staff@schlaugh.com`,
                 };
-                sendResendEmail(msg, (error) => {
-                  if (error) {
-                    return sendError(req, res, errMsg+"email server malapropriationologification");
-                  }
-                  else {
-                    var newCode = {
-                      _id: codeID,
-                      username: usernameHash,
-                      attempts: 0,
-                      creationTime: new Date(),
-                    }
-                    dbCreateOne(req, res, errMsg, 'resetCodes', newCode, function () {
-                      user.settings.recovery[today].push(newCode.creationTime);
-                      // victory state
-                      writeToUser(req, res, errMsg, user, function () { return res.send({error: false}); });
-                    });
-                  }
-                });
+                sendResendEmail(msg).then(() => {
+                  var newCode = {
+                    _id: codeID,
+                    username: usernameHash,
+                    attempts: 0,
+                    creationTime: new Date(),
+                  };
+                  dbCreateOne(req, res, errMsg, 'resetCodes', newCode, function () {
+                    user.settings.recovery[today].push(newCode.creationTime);
+                    writeToUser(req, res, errMsg, user, function () { return res.send({error: false}); });
+                  });
+                }, () => sendError(req, res, errMsg+"could not send recovery email"));
               }
             });
           });
