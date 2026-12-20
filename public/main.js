@@ -3464,54 +3464,61 @@ var createPostFooter = function (postElem, postData, type) {
   }
 }
 
-var createPrivateButton = function (parentElem, postData, prevButtonElem) {
+// Keep the last confirmed state while a request is in flight, including
+// when the same post is rendered again before the response arrives.
+const savingPrivacy = new Set();
 
-  var privateBtn = document.createElement("button");
-  privateBtn.setAttribute('class', 'footer-button filter-focus');
-  var alreadyPrivate = false;
-  if (postData.private) {
-    alreadyPrivate = true;
-    privateBtn.innerHTML = iconBank.unlock;
-    privateBtn.title = "un-private this post";
-  } else {
-    privateBtn.innerHTML = iconBank.lock;
-    privateBtn.title = "make this post private";
-  }
-  //
-  privateBtn.onclick = function() {
-    if (alreadyPrivate) {
-      postData.private = false;
-      $("post-"+postData.post_id+"-private-indicator").classList.add('removed')
-    } else {
-      postData.private = true;
-      $("post-"+postData.post_id+"-private-indicator").classList.remove('removed')
-    }
-
-    var newButt = createPrivateButton(parentElem, postData, privateBtn);
-    newButt.disabled = true;
-    setTimeout(function () {
-      newButt.disabled = false;
-    }, 4000);
-
-    const visibility = {post_id:postData.post_id, date:postData.date, private:postData.private};
-    ajaxCall('/makePostPrivate', 'POST', {postData:visibility}, function(json) {
-      var text = `post is now private<button onclick="privatePostExplain()" class="special text-button">(?)</button>`
-      if (alreadyPrivate) {
-        text = `post is now public`
-      }
-      showPostFooterNotification(text, postData.post_id);
+async function savePrivacyChange(url, data) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30000);
+  try {
+    const response = await fetch(url, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(data), signal:controller.signal
     });
+    return response.ok && (await response.json()).error === false;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
   }
+}
 
-  // append the elem
-  if (prevButtonElem) {
-    parentElem.insertBefore(privateBtn, prevButtonElem);
-    privateBtn.focus();
-    removeElement(prevButtonElem);
-  } else {
-    parentElem.appendChild(privateBtn);
-  }
-  return privateBtn;
+function renderPrivacy(post, button = $('post-'+post.post_id+'-privacy-button')) {
+  const indicator = $('post-'+post.post_id+'-private-indicator');
+  if (indicator) indicator.classList.toggle('removed', !post.private);
+  if (!button) return;
+  button.disabled = savingPrivacy.has(post.post_id);
+  button.setAttribute('aria-busy', String(button.disabled));
+  button.title = button.disabled ? 'saving privacy…' : post.private ? 'un-private this post' : 'make this post private';
+  button.innerHTML = button.disabled ? '…' : post.private ? iconBank.unlock : iconBank.lock;
+}
+
+var createPrivateButton = function (parentElem, postData) {
+  const button = document.createElement('button');
+  const id = postData.post_id;
+  button.id = 'post-'+id+'-privacy-button';
+  button.setAttribute('class', 'footer-button filter-focus');
+  parentElem.appendChild(button);
+  button.onclick = async function() {
+    if (savingPrivacy.has(id)) return;
+    const visibility = {post_id:id, date:postData.date, private:!postData.private};
+    savingPrivacy.add(id);
+    renderPrivacy(postData);
+    const saved = await savePrivacyChange('/makePostPrivate', {postData:visibility});
+    savingPrivacy.delete(id);
+    if (saved) postData.private = visibility.private;
+    renderPrivacy(postData);
+    if (!saved) return uiAlert("couldn't confirm the privacy change. refresh to check before trying again.");
+    if ($(id+'_post-footer-notification')) {
+      const text = postData.private
+        ? 'post is now private<button onclick="privatePostExplain()" class="special text-button">(?)</button>'
+        : 'post is now public';
+      showPostFooterNotification(text, id);
+    }
+  };
+  renderPrivacy(postData, button);
+  return button;
 }
 
 var isStillQuotable = function (postID, postElemID) {
@@ -4477,6 +4484,7 @@ var toggleAllowIndexing = function () {
 }
 
 var makeAllPostsPrivate = function (makePublic) {
+  if (savingPrivacy.size) return uiAlert("please wait for the current privacy change to finish.");
   var cur = "public";
   var tar = "private";
   if (makePublic) {
@@ -4486,8 +4494,17 @@ var makeAllPostsPrivate = function (makePublic) {
 
   verify(`R U SURE<br>you want to set EVERY SINGLE ONE of your posts to be `+tar+`? You can always switch them back to `+cur+` later, but if you have *some* marked public/private, this is going to erase that by setting all of them one way and cannot be easily undone (you'd have to go through and mark individual posts again)`, "YES MAKE THEM ALL "+tar, "HOLD UP", function (result) {
     if (!result) {return;}
-    ajaxCall('/makeAllPostsPrivate', 'POST', {makePublic}, function(json) {
-      // done
+    loading();
+    savePrivacyChange('/makeAllPostsPrivate', {makePublic}).then(saved => {
+      loading(true);
+      if (!saved) return uiAlert("couldn't confirm the privacy change. refresh to check before trying again.");
+      for (const post of Object.values(glo.postStash || {})) {
+        if (post && post._id === glo.userID) {
+          post.private = !makePublic;
+          renderPrivacy(post);
+        }
+      }
+      showChillNotification("all posts are now "+tar);
     });
   })
 }

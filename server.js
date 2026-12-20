@@ -254,6 +254,7 @@ var checkForUserUpdates = function (req, res, errMsg, userID, callback) {  // pu
         if (updatesNeedsUpdate) {
           user.pendingUpdates.lastUpdatedOn = today;
           var ref = user.pendingUpdates.updates;
+          const expectedPosts = {};
           //
           var loop = function (i, callback) {
             if (!updateList[i]) {return callback(user);}
@@ -263,7 +264,7 @@ var checkForUserUpdates = function (req, res, errMsg, userID, callback) {  // pu
               delete ref[updateList[i]];
               return loop(i+1, callback);
               //
-            } else if (user.posts[updateList[i]]) {      // it's an edit to an old post
+            } else if (user.posts[updateList[i]] && user.posts[updateList[i]][0].post_id === ref[updateList[i]][0].post_id) {
               // check existing tags
               var badTagArr = [];
               for (var tag in user.posts[updateList[i]][0].tags) {
@@ -274,7 +275,15 @@ var checkForUserUpdates = function (req, res, errMsg, userID, callback) {  // pu
                 }
               }
               deleteTagRefs(req, res, errMsg, badTagArr, updateList[i], user._id, function (resp) {
-                user.posts[resp.date] = ref[resp.date];         // the line where the update actually happens!
+                // Scheduled edits own the content only. A privacy change can happen
+                // even between this read and the write, so never copy a visibility flag.
+                const path = 'posts.'+resp.date+'.0.';
+                const edit = ref[resp.date][0];
+                expectedPosts[path+'post_id'] = edit.post_id;
+                for (const field of ['body','tags','title','edited']) {
+                  if (Object.hasOwn(edit, field)) user[path+field] = edit[field];
+                }
+                // URLs are already updated immediately when an edit is saved.
                 delete ref[resp.date];
                 return loop(i+1, callback);
               });
@@ -284,12 +293,11 @@ var checkForUserUpdates = function (req, res, errMsg, userID, callback) {  // pu
             }
           }
           loop(0, function (user) {
-            callback();
-            writeToUser(req, null, errMsg+'write failure in "checkForUserUpdates"<br>', user);
+            delete user.posts;
+            writeToUser(req, res, errMsg, user, callback, expectedPosts);
           });
         } else {
-          callback();
-          writeToUser(req, null, errMsg+'write failure in "checkForUserUpdates"<br>', user);
+          writeToUser(req, res, errMsg, user, callback);
         }
       });
     } else {  // no update needed
@@ -721,8 +729,7 @@ var lowercaseTagRef = function (ref) {
   return newRef;
 }
 
-var updateUserPost = function (req, res, errMsg, text, newTags, title, url, userID, user, callback) {
-  var tmrw = pool.getCurDate(-1);
+var updateUserPost = function (req, res, errMsg, text, newTags, title, url, userID, user, tmrw, callback) {
 
   // lowercase copy of the newTags
   var newTagsLowerCased = lowercaseTagRef(newTags);
@@ -765,7 +772,6 @@ var updateUserPost = function (req, res, errMsg, text, newTags, title, url, user
         url: url,
         post_id: resp.post_id,
       }];
-      user.postListPending.push({date:tmrw, num:0});
       //
       var tagArr = [];
       for (var tag in newTagsLowerCased) {    // add a ref in the tag db for each tag
@@ -774,51 +780,31 @@ var updateUserPost = function (req, res, errMsg, text, newTags, title, url, user
       createTagRefs(req, res, errMsg, tagArr, tmrw, userID, function () {
         return callback();
       });
-    });
+    }, tmrw);
   }
 }
 
-var deletePost = function (req, res, errMsg, user, date, callback) {
-  if (!user.posts[date]) {return sendError(req, res, errMsg+" post not found");}
-  var deadTags = [];
-  for (var tag in user.posts[date][0].tags) {
-    if (user.posts[date][0].tags.hasOwnProperty(tag)) {
-      deadTags.push(tag.toLowerCase());
-    }
+var deletePost = function (req, res, errMsg, user, date, callback, drafts) {
+  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !user.posts[date]) {
+    return sendError(req, res, errMsg+" post not found");
   }
-  deleteTagRefs(req, res, errMsg, deadTags, date, user._id, function () {
-    if (user.posts[date][0].url) {
-      delete user.customURLs[user.posts[date][0].url];
-    }
-    // is this a pending or an OLD post?
-    if (date === pool.getCurDate(-1)) {
-      user.postListPending.pop();   //currently assumes that postListPending only ever contains 1 post
-      //
-      dbDeleteByID(req, res, errMsg, 'posts', user.posts[date][0].post_id, function () {
-        delete user.posts[date];
-        writeToUser(req, res, errMsg, user, function () {
-          return callback();
-        });
-      });
-    } else {    // for OLD posts
-      for (var i = 0; i < user.postList.length; i++) {
-        if (user.postList[i].date === date) {
-          user.postList.splice(i, 1);
-          break;
-        }
-      }
-      if (user.pendingUpdates && user.pendingUpdates.updates && user.pendingUpdates.updates[date]) {
-        delete user.pendingUpdates.updates[date];
-      }
-      clearPostFromCache(date, user._id);
-      nullPostFromPosts(req, res, errMsg, user.posts[date][0].post_id, function () {
-        delete user.posts[date];
-        writeToUser(req, res, errMsg, user, function () {
-          return callback();
-        });
-      });
-    }
-  });
+  const post = user.posts[date][0];
+  const pending = date === pool.getCurDate(-1);
+  const expected = {['posts.'+date+'.0.post_id']:post.post_id};
+  const update = {
+    $unset:{['posts.'+date]:'', ['pendingUpdates.updates.'+date]:''},
+    $pull:{postList:{date}, postListPending:{date}}
+  };
+  if (post.url && /^[a-zA-Z0-9_-]+$/.test(post.url)) update.$unset['customURLs.'+post.url] = '';
+  if (drafts) update.$set = {drafts};
+  dbUpdateByID(req, res, errMsg, 'users', user._id, update, function () {
+    clearPostFromCache(date, user._id);
+    const deadTags = Object.keys(post.tags || {}).map(tag => tag.toLowerCase());
+    deleteTagRefs(req, res, errMsg, deadTags, date, user._id, function () {
+      if (pending) return dbDeleteByID(req, res, errMsg, 'posts', post.post_id, callback);
+      nullPostFromPosts(req, res, errMsg, post.post_id, callback);
+    });
+  }, expected);
 }
 
 // **** the "tagsByTag" db  is where we store references to posts, indexed by TAG, and in arrays sorted by date, oldest to newest
@@ -1450,7 +1436,11 @@ var dbCreateOne = function (req, res, errMsg, collection, object, callback) {
   });
 }
 
-var dbWriteByID = function (req, res, errMsg, collection, _id, object, callback) {
+var dbWriteByID = function (req, res, errMsg, collection, _id, object, callback, expectedFields) {
+  dbUpdateByID(req, res, errMsg, collection, _id, {$set:object}, callback, expectedFields);
+}
+
+var dbUpdateByID = function (req, res, errMsg, collection, _id, update, callback, expectedFields) {
   if (typeof _id !== 'string') {
     if (typeof _id !== 'object' || !ObjectId.isValid(_id)) {
       return sendError(req, res, errMsg+'invalid ID on dbWriteByID');
@@ -1458,10 +1448,10 @@ var dbWriteByID = function (req, res, errMsg, collection, _id, object, callback)
   }
 
   var dbTimer = setDbTimer(req, res, errMsg);
-  db.collection(collection).updateOne({_id:_id}, {$set: object})
+  db.collection(collection).updateOne({...expectedFields, _id}, update)
   .then(document => {
     cancelDbTimer(dbTimer, () => {
-      if (!document) {
+      if (!document || (expectedFields && !document.matchedCount)) {
         if (res) {
           return sendError(req, res, errMsg+"db write error, could not find document");
         } else if (callback) {
@@ -1470,8 +1460,8 @@ var dbWriteByID = function (req, res, errMsg, collection, _id, object, callback)
       } else {
         if (callback) { callback(); }
         //
-        if (object && collection !== 'dbStats') {
-          var size = BSON.calculateObjectSize(object);
+        if (collection !== 'dbStats') {
+          var size = BSON.calculateObjectSize(update.$set && Object.keys(update).length === 1 ? update.$set : update);
           if (size) {
             size = Math.ceil(size/1000);
             incrementDbStat('write', size)
@@ -1575,7 +1565,7 @@ var readMultiUsers = function (req, res, errMsg, authorIdList, propRef, callback
   });
 }
 
-var writeToUser = function (req, res, errMsg, userObj, callback) {
+var writeToUser = function (req, res, errMsg, userObj, callback, expectedFields) {
   if (!callback) {res = null;}  // so if the thread isn't waiting for the write, then we don't try using res after it already sent later in the thread
   var userID = userObj._id;
   delete userObj._id; // this removes the id from what we are trying to write, since we never want to write an _id...
@@ -1585,7 +1575,7 @@ var writeToUser = function (req, res, errMsg, userObj, callback) {
     if (callback) {
       callback();
     }
-  });
+  }, expectedFields);
 }
 
 var createUserUrl = function (req, res, errMsg, username, authorID, callback) {    //creates a listing in the userUrl collection
@@ -1813,8 +1803,7 @@ app.post('/admin/deletePost', function(req, res) {
       if (!post.authorID) {return res.send({error:"missing authorID... is this post already deleted?"});}
       if (!post.date) {return res.send({error:"the post data does not include a date? but it did have an authorID????"});}
 
-      readUser(req, res, 'adminErrMsg', post.authorID, {list:['posts','postList', 'postListPending','postListUpdatedOn', 'pendingUpdates', 'bio', 'customURLs']}, function (user) {
-        pushNewToPostlist(user); //in case they want to delete a post from today that is still in pendingList
+      readUser(req, res, 'adminErrMsg', post.authorID, {list:['posts']}, function (user) {
         // before changing anything, verify the postID corresponds with the date
         if (user.posts[post.date] && user.posts[post.date][0].post_id === req.body.post_id) {
           deletePost(req, res, 'adminErrMsg', user, post.date, function () {
@@ -2376,9 +2365,8 @@ app.post('/postPost', function(req, res) {
   var errMsg = "your post was not successfully saved<br><br>";
   if (!req.body || !req.body.key) {return sendError(req, res, errMsg+"malformed request 119");}
   //
-  readCurrentUser(req, res, errMsg, {list:['posts','username', 'postList', 'postListPending','postListUpdatedOn', 'customURLs', 'drafts']}, function (user) {
+  readCurrentUser(req, res, errMsg, {list:['posts','username','customURLs','drafts']}, function (user) {
     var userID = user._id;
-    pushNewToPostlist(user);
 
     var tmrw = pool.getCurDate(-1);
     var parsedPost = pool.screenInputTextForImagesAndLinks(req.body.body);
@@ -2387,8 +2375,7 @@ app.post('/postPost', function(req, res) {
     if (req.body.remove || (parsedPost.string === "" && !req.body.tags && !req.body.title)) {
 
       if (user.drafts && user.drafts[0]) {
-        user.drafts = [];
-        writeToUser(req, res, errMsg, user, function () {
+        writeToUser(req, res, errMsg, {_id:userID, drafts:[]}, function () {
           pongOnPostSubmit(userID, req.body.key, false);
           return res.send({error:false, body:"", tags:{}, title:""});
         });
@@ -2419,35 +2406,34 @@ app.post('/postPost', function(req, res) {
           if (resp.error) {return sendError(req, res, errMsg+resp.error);}
 
           if (req.body.asDraft) {
-            user.drafts = [{
-              body: parsedPost.string,
-              tags: tags,
-              title: title,
-              url: url,
-            }];
-            if (user.posts[tmrw]) {
-              writeToUser(req, res, errMsg, user, function () {
-                user._id = userID;
-                deletePost(req, res, errMsg, user, tmrw, function () {
-                  pongOnPostSubmit(userID, req.body.key, {body:parsedPost.string, tags:tags, title:title, url:url, draft:true});
-                  return res.send({error:false, body:parsedPost.string, tags:tags, title:title, url:url, linkProblems:linkProblems});
-                });
-              });
-            } else {
-              writeToUser(req, res, errMsg, user, function () {
-                pongOnPostSubmit(userID, req.body.key, {body:parsedPost.string, tags:tags, title:title, url:url, draft:true});
-                return res.send({error:false, body:parsedPost.string, tags:tags, title:title, url:url, linkProblems:linkProblems});
-              });
-            }
-
+            const drafts = [{body:parsedPost.string, tags, title, url}];
+            const saved = function () {
+              pongOnPostSubmit(userID, req.body.key, {...drafts[0], draft:true});
+              return res.send({error:false, ...drafts[0], linkProblems});
+            };
+            if (user.posts[tmrw]) return deletePost(req, res, errMsg, user, tmrw, saved, drafts);
+            writeToUser(req, res, errMsg, {_id:userID, drafts}, saved);
           } else {
-            // clear drafts, since they are scheduling for publish, and can only have one or the other
-            user.drafts = [];
-            updateUserPost(req, res, errMsg, parsedPost.string, tags, title, url, userID, user, function () {
-              writeToUser(req, res, errMsg, user, function () {
+            const existing = user.posts[tmrw] && user.posts[tmrw][0];
+            const oldURL = existing && existing.url;
+            updateUserPost(req, res, errMsg, parsedPost.string, tags, title, url, userID, user, tmrw, function () {
+              const path = 'posts.'+tmrw;
+              const expected = {};
+              const update = {$set:{drafts:[]}};
+              if (existing) {
+                expected[path+'.0.post_id'] = existing.post_id;
+                for (const key of ['body','tags','title','url']) update.$set[path+'.0.'+key] = existing[key];
+              } else {
+                expected[path] = {$exists:false};
+                update.$set[path] = user.posts[tmrw];
+                update.$push = {postListPending:{date:tmrw, num:0}};
+              }
+              if (oldURL && oldURL !== url && /^[a-zA-Z0-9_-]+$/.test(oldURL)) update.$unset = {['customURLs.'+oldURL]:''};
+              if (url && url !== oldURL) update.$set['customURLs.'+url] = {date:tmrw};
+              dbUpdateByID(req, res, errMsg, 'users', userID, update, function () {
                 pongOnPostSubmit(userID, req.body.key, {body:parsedPost.string, tags:tags, title:title, url:url});
                 return res.send({error:false, body:parsedPost.string, tags:tags, title:title, url:url, linkProblems:linkProblems});
-              });
+              }, expected);
             });
           }
         });
@@ -2467,7 +2453,10 @@ app.post('/editOldPost', function (req, res) {
       readCurrentUser(req, res, errMsg, {list:['posts', 'pendingUpdates', 'bio', 'customURLs', 'username', 'iconURI']}, function (user) {
         // before changing anything, verify the postID corresponds with the date
         var date = req.body.date;
-        if ((date === "bio" && req.body.post_id === "bio") || (user.posts[date] && user.posts[date][0].post_id === req.body.post_id)) {
+        const isBio = date === "bio" && req.body.post_id === "bio";
+        if (isBio || (typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) && user.posts[date] && user.posts[date][0].post_id === req.body.post_id)) {
+          const changes = {_id:user._id};
+          const expected = isBio ? {} : {['posts.'+date+'.0.post_id']:req.body.post_id};
 
           var parsedPost = pool.screenInputTextForImagesAndLinks(req.body.text);
 
@@ -2475,7 +2464,7 @@ app.post('/editOldPost', function (req, res) {
           if (parsedPost.error || parsedPost.string === "") {
             if (user.pendingUpdates && user.pendingUpdates.updates && user.pendingUpdates.updates[date]) {
               delete user.pendingUpdates.updates[date];
-              writeToUser(req, res, errMsg, user, function () {
+              writeToUser(req, res, errMsg, {_id:user._id, pendingUpdates:user.pendingUpdates}, function () {
                 return res.send({error:false, body:"", tags:{}, title:"", url:"",});
               });
             } else {return sendError(req, res, errMsg+"edit not found");}
@@ -2506,11 +2495,12 @@ app.post('/editOldPost', function (req, res) {
               user = urlVal.user;
               // on a new post, the following happens as part of updating the rest of the post,
               // here, the post goes into pendingUpdates, so we need to do it separately right away
-              user.posts[date][0].url = url;
+              changes['posts.'+date+'.0.url'] = url;
+              if (user.customURLs) changes.customURLs = user.customURLs;
               if (req.body.onlyTheUrlHasBeenChanged) {
-                return writeToUser(req, res, errMsg, user, function () {
+                return writeToUser(req, res, errMsg, changes, function () {
                   return res.send({error:false, body:"", onlyTheUrlHasBeenChanged:true, url:url, date:date});
-                });
+                }, expected);
               }
             }
             //
@@ -2531,9 +2521,10 @@ app.post('/editOldPost', function (req, res) {
                   }];
                 }
                 user.pendingUpdates.updates[date] = newPost;
-                writeToUser(req, res, errMsg, user, function () {
+                changes.pendingUpdates = user.pendingUpdates;
+                writeToUser(req, res, errMsg, changes, function () {
                   return res.send({error:false, body:parsedPost.string, tags:tags, title:title, url:url, linkProblems:linkProblems});
-                });
+                }, expected);
               });
             });
           }
@@ -2546,38 +2537,40 @@ app.post('/editOldPost', function (req, res) {
 });
 
 //
-app.post('/makePostPrivate', function (req, res) {
-  var errMsg = "the post privacy was not successfully toggled<br><br>";
-  if (!req.body.postData.post_id || !req.body.postData.date) {return sendError(req, res, errMsg+"malformed request 1514");}
-  readCurrentUser(req, res, errMsg, {list:['posts',],}, function (user) {
+// Match the post identity in the same write that changes visibility. Never
+// replace a snapshot of posts that may have been edited since the read.
+function savePrivacy(req, res, userID, posts, makePrivate) {
+  const changes = {_id:userID};
+  const expected = {};
+  for (const post of posts) {
+    const path = 'posts.'+post.date+'.0.';
+    expected[path+'post_id'] = post.post_id;
+    changes[path+'private'] = makePrivate;
+  }
+  writeToUser(req, res, 'unable to update post privacy', changes, function () {
+    for (const post of posts) clearPostFromCache(post.date, userID);
+    res.send({error:false});
+  }, expected);
+}
 
-    // first verify the postID corresponds with the date (this makes sure a user is privating their own post)
-    if (user.posts[req.body.postData.date] && user.posts[req.body.postData.date][0].post_id === req.body.postData.post_id) {
-      user.posts[req.body.postData.date][0].private = req.body.postData.private;
-      clearPostFromCache(req.body.postData.date, user._id);
-      //
-      writeToUser(req, res, errMsg, user, function () { return res.send({error: false}); });
-    } else {
-      return sendError(req, res, errMsg+"postID and date miscoresponce");
-    }
+app.post('/makePostPrivate', function (req, res) {
+  const post = req.body.postData;
+  if (!post || typeof post.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(post.date) ||
+      typeof post.post_id !== 'string' || !post.post_id || typeof post.private !== 'boolean') {
+    return res.send({error:'invalid post privacy request'});
+  }
+  idScreen(req, res, 'unable to update post privacy', function (userID) {
+    savePrivacy(req, res, userID, [post], post.private);
   });
 });
 
-//
 app.post('/makeAllPostsPrivate', function (req, res) {
-  var errMsg = "posts were not successfully privated<br><br>";
-  readCurrentUser(req, res, errMsg, {list:['posts',],}, function (user) {
-
-    for (var date in user.posts) { if (user.posts.hasOwnProperty(date)) {
-      var dir = true;
-      if (req.body.makePublic) {
-        dir = false;
-      }
-      user.posts[date][0].private = dir;
-      clearPostFromCache(date, user._id);
-    }}
-    
-    writeToUser(req, res, errMsg, user, function () { return res.send({error: false}); });
+  const {makePublic = false} = req.body;
+  if (typeof makePublic !== 'boolean') return res.send({error:'invalid post privacy request'});
+  readCurrentUser(req, res, 'unable to update post privacy', {list:['posts']}, function (user) {
+    const posts = Object.entries(user.posts).map(([date, entries]) => ({date, post_id:entries[0].post_id}));
+    if (!posts.length) return res.send({error:false});
+    savePrivacy(req, res, user._id, posts, !makePublic);
   });
 });
 
@@ -2585,12 +2578,10 @@ app.post('/makeAllPostsPrivate', function (req, res) {
 app.post('/deleteOldPost', function (req, res) {
   var errMsg = "the post was not successfully deleted<br><br>";
   if (!req.body.post_id || !req.body.date) {return sendError(req, res, errMsg+"malformed request 813");}
-  readCurrentUser(req, res, errMsg, {list:['posts','postList', 'postListPending','postListUpdatedOn', 'pendingUpdates', 'bio', 'customURLs']}, function (user) {
+  readCurrentUser(req, res, errMsg, {list:['posts']}, function (user) {
     if (req.body.date === "bio" && req.body.post_id === "bio") {
-      user.bio = "";
-      writeToUser(req, res, errMsg, user, function () { return res.send({error: false}); });
+      writeToUser(req, res, errMsg, {_id:user._id, bio:""}, function () { return res.send({error: false}); });
     } else {
-      pushNewToPostlist(user); //in case they want to delete a post from today that is still in pendingList
       // before changing anything, verify the postID corresponds with the date
       if (user.posts[req.body.date] && user.posts[req.body.date][0].post_id === req.body.post_id) {
         deletePost(req, res, errMsg, user, req.body.date, function () {
@@ -4167,6 +4158,7 @@ app.get('/:author/~rss', function (req, res) {
 
 //
 app.get('/~getAllMyData', function(req, res) {
+  res.set('Cache-Control', 'no-store');
   var errMsg = "error getting all the data<br><br>"
   readCurrentUser(req, res, errMsg, {}, function (user) {
     return res.send(user);

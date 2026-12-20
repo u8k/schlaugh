@@ -54,17 +54,55 @@ async function page(cookie, expected) {
   return result.cookie;
 }
 
-// Load the same browser bundle and password-change handler as the settings page.
-async function testPasswordChange(cookie, _id) {
+// Load the same scripts as the browser, with an isolated DOM stub per test.
+function loadBrowser() {
   const vm = require('node:vm');
   const fs = require('node:fs');
-  const browser = {crypto, console, TextEncoder, TextDecoder, setTimeout, clearTimeout,
+  const browser = {crypto, console, TextEncoder, TextDecoder, setTimeout, clearTimeout, AbortController,
     Uint8Array, ArrayBuffer, atob, btoa, navigator:{userAgent:'test'}, addEventListener() {},
     document:{getElementById:()=>({})}};
   browser.window = browser.self = browser;
   for (const name of ['openpgp.min','pool','main']) {
     vm.runInNewContext(fs.readFileSync(require.resolve('../public/'+name+'.js'),'utf8'),browser);
   }
+  return browser;
+}
+
+async function testPrivacyButton() {
+  const browser = loadBrowser();
+  const post = {date:'2024-08-12',post_id:'sample',private:false};
+  const elements = {};
+  let indicatorVisible = false;
+  let errors = 0;
+  browser.document.getElementById = id => elements[id];
+  browser.document.createElement = () => ({setAttribute() {}});
+  elements['post-sample-private-indicator'] = {classList:{toggle(name,hide) { indicatorVisible = !hide; }}};
+  browser.uiAlert = () => errors++;
+  const parent = {appendChild(el) { elements[el.id] = el; }};
+  const button = browser.createPrivateButton(parent,post);
+  const reply = error => ({ok:true,json:async () => ({error})});
+  for (const action of ['success','rejected','offline','invalid response','success']) {
+    const wasPrivate = post.private;
+    const pending = Promise.withResolvers();
+    browser.fetch = () => pending.promise;
+    const saving = button.onclick();
+    assert(button.disabled);
+    assert.equal(post.private,wasPrivate);
+    assert.equal(indicatorVisible,wasPrivate);
+    if (action === 'offline') pending.reject(new Error('offline'));
+    else if (action === 'invalid response') pending.resolve({ok:true,json:async () => ({})});
+    else pending.resolve(reply(action === 'success' ? false : 'rejected'));
+    await saving;
+    assert(!button.disabled);
+    assert.equal(post.private,action === 'success' ? !wasPrivate : wasPrivate);
+    assert.equal(indicatorVisible,post.private);
+  }
+  assert.equal(errors,3);
+  console.log('Passed pending, confirmed and failed privacy button checks');
+}
+
+async function testPasswordChange(cookie, _id) {
+  const browser = loadBrowser();
   const pgp = browser.openpgp;
   const generate = passphrase => pgp.generateKey({userIds:[{name:'test',email:'test@example.com'}],
     curve:'curve25519', passphrase});
@@ -143,11 +181,112 @@ async function testPostFormat() {
   console.log('Passed POST content type and size checks');
 }
 
+async function testPostPrivacy(cookie, _id) {
+  const pool = require('../public/pool');
+  const today = pool.getCurDate;
+  const users = db.collection('users');
+  const author = String(_id);
+  const dates = [today(4),today(3),today(2),today(1)];
+  const posts = {};
+  for (const [i,date] of dates.entries()) {
+    posts[date] = [{post_id:'post'+i, body:'original', tags:{}, private:i%2 === 0}];
+  }
+  await users.updateOne({_id}, {$set:{posts, postList:dates.map(date => ({date,num:0}))}});
+  const toggle = (i,flag) => request('/makePostPrivate', cookie, {
+    postData:{date:dates[i],post_id:'post'+i,private:flag}
+  });
+  const read = async (date,viewer) => (await request('/getPosts',viewer,{postCode:'TFTF',author,date})).json;
+  try {
+    for (const [i,date] of dates.entries()) {
+      await request('/editOldPost',cookie,{date,post_id:'post'+i,text:'edited '+i,title:'new',tags:'',url:''});
+    }
+    await toggle(2,false);
+    await toggle(3,true);
+    // Simulate tomorrow, including an old queued edit with an obsolete visibility flag.
+    await users.updateOne({_id}, {$set:{['pendingUpdates.updates.'+dates[0]+'.0.private']:false}});
+    pool.getCurDate = (days=0) => today(days-1);
+    assert.equal((await read(dates[0],'')).four04,true);
+    for (const [i,date] of dates.entries()) {
+      const hidden = i === 0 || i === 3;
+      const own = (await read(date,cookie)).posts[0];
+      assert.equal(own.body,'edited '+i);
+      assert.equal(own.private,hidden);
+      const guest = await read(date,'');
+      if (hidden) assert.equal(guest.posts,undefined);
+      else assert.equal(guest.posts[0].body,own.body);
+    }
+    await request('/editOldPost',cookie,{date:dates[1],post_id:'post1',text:'bulk edit',title:'',tags:'',url:''});
+    await request('/makeAllPostsPrivate',cookie,{});
+    pool.getCurDate = (days=0) => today(days-2);
+    assert.equal((await read(dates[1],'')).four04,true);
+    assert.equal((await read(dates[1],cookie)).posts[0].body,'bulk edit');
+    await request('/makeAllPostsPrivate',cookie,{makePublic:true});
+    assert.equal((await read(dates[1],'')).posts[0].body,'bulk edit');
+  } finally {
+    pool.getCurDate = today;
+  }
+  console.log('Passed scheduled edit, individual and bulk privacy checks');
+}
+
+async function testConcurrentPrivacy(cookie, other, _id) {
+  const today = require('../public/pool').getCurDate;
+  const date = today(4);
+  const tomorrow = today(-1);
+  const users = db.collection('users');
+  const updateOne = Collection.prototype.updateOne;
+  const post = {key:'test',body:'new text',title:'title',tags:'',url:'scheduled'};
+  let flag = false;
+  async function save(data, path = '/postPost') {
+    flag = !flag;
+    let injected = false;
+    try {
+      Collection.prototype.updateOne = async function(query, ...args) {
+        if (!injected && this.collectionName === 'users' && _id.equals(query._id)) {
+          injected = true;
+          await request('/makePostPrivate',other,{postData:{date,post_id:'post0',private:flag}});
+        }
+        return updateOne.call(this,query,...args);
+      };
+      await request(path,cookie,data);
+    } finally {
+      Collection.prototype.updateOne = updateOne;
+    }
+    assert(injected);
+    const user = await users.findOne({_id});
+    assert.equal(user.posts[date][0].private,flag);
+    return user;
+  }
+  assert.equal((await save({...post,asDraft:true})).drafts[0].body,post.body);
+  let user = await save(post);
+  assert.equal(user.drafts.length,0);
+  assert.equal(user.postListPending[0].date,tomorrow);
+  assert.equal(user.customURLs.scheduled.date,tomorrow);
+  const post_id = user.posts[tomorrow][0].post_id;
+  await request('/makePostPrivate',other,{postData:{date:tomorrow,post_id,private:true}});
+  user = await save({...post,body:'revised',url:'renamed'});
+  assert.equal(user.posts[tomorrow][0].private,true);
+  assert.equal(user.posts[tomorrow][0].body,'revised');
+  assert.equal(user.customURLs.scheduled,undefined);
+  assert.equal(user.customURLs.renamed.date,tomorrow);
+  user = await save({...post,asDraft:true});
+  assert.equal(user.posts[tomorrow],undefined);
+  assert.equal(user.drafts[0].body,post.body);
+  assert.equal(user.postListPending.length,0);
+  assert.equal(user.customURLs.renamed,undefined);
+  assert.equal((await save({...post,remove:true})).drafts.length,0);
+  user = await save({date:today(3),post_id:'post1'},'/deleteOldPost');
+  assert.equal(user.posts[today(3)],undefined);
+  assert(!user.postList.some(p => p.date === today(3)));
+  assert.equal((await save({date:'bio',post_id:'bio'},'/deleteOldPost')).bio,'');
+  console.log('Passed concurrent privacy checks for drafts, scheduling and deletion');
+}
+
 async function run() {
   await client.connect();
   await testPostFormat();
   // Avoid concurrent first-use creation of the unrelated daily stats record.
-  await db.collection('dbStats').insertOne({_id:require('../public/pool').getCurDate()});
+  await db.collection('dbStats').insertMany([0,-1,-2].map(d => ({_id:require('../public/pool').getCurDate(d)})));
+  await testPrivacyButton();
   await page('', false);
   const first = (await request('/register', '', account)).cookie;
   await page(first, true);
@@ -172,6 +311,11 @@ async function run() {
     Collection.prototype.findOne = findOne;
   }
   const user = await db.collection('users').findOne({username:account.username});
+  await testPostPrivacy(first,user._id);
+  await testConcurrentPrivacy(first,otherLogin,user._id);
+  const data = await fetch('http://127.0.0.1:' + server.address().port + '/~getAllMyData', {headers:{cookie:first}});
+  assert.equal(data.headers.get('cache-control'),'no-store');
+  assert.equal((await data.json()).username,account.username);
   const helper = express();
   helper.use(cookieSession({keys:[env.COOKIE_SESSION_KEY], name:'session'}));
   helper.get('/', (req,res) => { req.session.user = {_id:user._id}; res.end(); });
