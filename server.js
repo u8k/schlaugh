@@ -12,7 +12,7 @@ var pool = require('./public/pool.js');
 var schlaunquer = require('./public/schlaunquer.js');
 var adminB = require('./public/adminB.js');
 var BSON = require('mongodb').BSON;
-var randomBytes = require('crypto').randomBytes;
+const {randomBytes, createHash} = require('node:crypto');
 
 // dev has to be opted INTO explicitly. if this is ever read the wrong way round,
 // or an env var goes missing, the app must land in production mode, not dev
@@ -149,6 +149,7 @@ function revokeSessions(req, res, id, changes, callback, oldPasswordHash) {
   if (oldPasswordHash !== undefined) filter.password = oldPasswordHash;
   const update = {$inc:{sessionVersion:1}};
   if (changes) update.$set = changes;
+  if (changes?.password) update.$unset = {recoveryLinks:1};
   db.collection('users').findOneAndUpdate(filter, update, {
     returnDocument:'after', projection:{sessionVersion:1}
   }).then(user => {
@@ -1670,10 +1671,18 @@ app.post('/admin/watchMessages', function(req, res) {
 });
 
 app.post('/admin/resetCodes', function(req, res) {
-  adminGate(req, res, function () {
-    dbReadMany(req, res, 'resetCodes errMsg', 'resetCodes', null, {}, function (codes) {
-      return res.send(codes);
-    });
+  adminGate(req, res, async function () {
+    try {
+      const records = await db.collection('users').aggregate([
+        {$unwind:'$recoveryLinks'},
+        {$match:{'recoveryLinks.expiresAt':{$gt:new Date(Date.now())},'recoveryLinks.attempts':{$lt:5}}},
+        {$project:{attempts:'$recoveryLinks.attempts',expiresAt:'$recoveryLinks.expiresAt'}},
+        {$limit:1000}
+      ]).toArray();
+      res.send(records);
+    } catch {
+      sendError(req, res, 'Unable to list recovery requests.');
+    }
   });
 });
 
@@ -3389,9 +3398,9 @@ app.post('/changeEmail', function (req, res) {
       bcrypt.hash(req.body.email, 10, function(err, emailHash) {
         if (err) {return sendError(req, res, errMsg+err);}
         else {
-          writeToUser(req, res, errMsg, {_id:user._id, email:emailHash}, function () {
+          dbUpdateByID(req, res, errMsg, 'users', user._id, {$set:{email:emailHash}, $unset:{recoveryLinks:1}}, function () {
             return res.send({error: false, email: req.body.email});
-          });
+          }, {password:user.password, email:user.email});
         }
       });
     });
@@ -3460,145 +3469,120 @@ app.post('/changePasswordFin', function (req, res) {
   });
 });
 
-// request password reset code
-app.post('/passResetRequest', function (req, res) {
-  var errMsg = "password reset request error<br><br>";
-  if (!req.body.username || !req.body.email) {return sendError(req, res, errMsg+"malformed request 258")}
-  if (rateLimited('reset-'+req.ip, 10)) {return res.send({error:tooMany});}
+// Keep only digests on the account. Never accept legacy username-only codes.
+const recoveryLifetime = 60 * 60 * 1000;
+const invalidRecovery = 'This recovery link is invalid or expired. Please request a new one.';
+let recoveryIndex;
+function linkDigest(code) {
+  return createHash('sha256').update(code).digest('hex');
+}
+
+function activeLink(code) {
+  return {
+    digest:linkDigest(code),
+    expiresAt:{$gt:new Date(Date.now())}, attempts:{$lt:5}
+  };
+}
+
+async function recoveryAccount(code) {
+  if (typeof code !== 'string' || !/^[a-f0-9]{64}$/.test(code)) return null;
+  return db.collection('users').findOne({recoveryLinks:{$elemMatch:activeLink(code)}},
+    {projection:{username:1}});
+}
+
+app.post('/passResetRequest', async function (req, res) {
+  const {username,email} = req.body;
+  if (!username || !email || typeof username !== 'string' || typeof email !== 'string') {
+    return res.send({error:'Enter your username and recovery email.'});
+  }
+  if (rateLimited('reset-'+req.ip, 10)) return res.send({error:tooMany});
   recordAttempt('reset-'+req.ip);
-  getUserIdFromName(req, res, errMsg, req.body.username, function (userID) {
-    if (!userID) {return res.send({error: false});}  // if username is not registered, don't tell them that... i guess
-    readUser(req, res, errMsg, userID, {list:['email', 'settings',]}, function(user) {
-      if (!user) {return sendError(req, res, errMsg+"username is registered but user record not found");}
-      // first check if user already has an active reset code
-      var today = pool.getCurDate();
-      if (user.settings && user.settings.recovery && user.settings.recovery[today]) {
-        var arr = user.settings.recovery[today];
-        if (arr.length && arr.length > 6) {        // if they've already made 7 requests today,
-          return res.send({error: false});
-        }
-        var now = new Date();
-        if ((now - arr[arr.length-1]) < 600000) {  // if it's been < 10min since last request,
-          return res.send({error: false});
-        }
-      } else {
-        if (!user.settings.recovery) {user.settings.recovery = {};}
-        user.settings.recovery[today] = [];
-      }
-      bcrypt.compare(req.body.email, user.email, function(err, isMatch){
-        if (err) {return sendError(req, res, errMsg+err);}
-        else if (!isMatch) {res.send({error: false});}    // DO NOT send ANY indication of if there was a match
-        else {
-          // generate code, and send email
-          genID(req, res, errMsg, 'resetCodes', 20, function (codeID) {
-            bcrypt.hash(req.body.username.toLowerCase(), 10, function(err, usernameHash){
-              if (err) {return sendError(req, res, errMsg+err);}
-              else {
-                var msg = {
-                  to: req.body.email,
-                  from: 'noreply@schlaugh.com',
-                  subject: 'schlaugh account recovery',
-                  html: `<a href="https://www.schlaugh.com/~recovery/`+codeID+`">click here to reset your schlaugh password</a><br><br>or paste the following link into your browser: schlaugh.com/~recovery/`+codeID+`<br><br>If you did not request a password reset for your schlaugh account, then kindly do nothing at all and the reset link will shortly be deactivated.<br><br>please do not reply to this email, or otherwise allow anyone to see its contents, as the reset link is a powerful secret. But if you need additional assistance accessing your account please do contact staff@schlaugh.com`,
-                };
-                sendResendEmail(msg).then(() => {
-                  var newCode = {
-                    _id: codeID,
-                    username: usernameHash,
-                    attempts: 0,
-                    creationTime: new Date(),
-                  };
-                  dbCreateOne(req, res, errMsg, 'resetCodes', newCode, function () {
-                    user.settings.recovery[today].push(newCode.creationTime);
-                    writeToUser(req, res, errMsg, user, function () { return res.send({error: false}); });
-                  });
-                }, () => sendError(req, res, errMsg+"could not send recovery email"));
-              }
-            });
-          });
-        }
+  const users = db.collection('users');
+  const done = () => res.send({error:false});
+  try {
+    const ref = await db.collection('userUrls').findOne({_id:username.toLowerCase()});
+    if (!ref) return done();
+    const user = await users.findOne({_id:getObjId(ref.authorID)}, {projection:{password:1,email:1}});
+    if (!user?.email || !await bcrypt.compare(email,user.email)) return done();
+    // Build once per process, before sending the first link.
+    recoveryIndex ??= users.createIndex({'recoveryLinks.digest':1}, {sparse:true})
+      .catch(err => { recoveryIndex = null; throw err; });
+    await recoveryIndex;
+    const code = randomBytes(32).toString('hex');
+    const digest = linkDigest(code);
+    const now = Date.now();
+    const today = 'settings.recovery.'+pool.getCurDate();
+    // Reserve the send atomically with the per-account cooldown and daily cap.
+    const filter = {_id:user._id, password:user.password, email:user.email};
+    const reserved = await users.updateOne({...filter,
+      [today+'.6']:{$exists:false}, [today]:{$not:{$gte:new Date(now-600000)}}
+    }, {$push:{[today]:new Date(now)}});
+    if (!reserved.matchedCount) return done();
+    const url = 'https://www.schlaugh.com/~recovery/'+code;
+    try {
+      await sendResendEmail({
+        to:email, from:'noreply@schlaugh.com', subject:'schlaugh account recovery',
+        html:'<a href="'+url+'">click here to reset your schlaugh password</a><br><br>'+
+          'or paste this link into your browser: '+url+'<br><br>'+
+          'This link expires in one hour. If you did not request a reset, ignore this email. '+
+          'Keep this link private. For assistance contact staff@schlaugh.com.'
       });
+    } catch {
+      await users.updateOne({_id:user._id}, {$pull:{[today]:new Date(now)}});
+      return sendError(req, res, 'could not send recovery email');
+    }
+    // A credential change while Resend was processing the email cancels issuance.
+    const link = {digest, attempts:0, expiresAt:new Date(Date.now()+recoveryLifetime)};
+    await users.updateOne(filter, {$push:{recoveryLinks:{$each:[link], $slice:-7}}});
+    return done();
+  } catch {
+    return sendError(req, res, 'Unable to request password recovery.');
+  }
+});
+
+app.get('/~recovery/:code', async function (req, res) {
+  res.set({'Cache-Control':'no-store','Referrer-Policy':'no-referrer'});
+  try {
+    const user = await recoveryAccount(req.params.code);
+    if (user) req.session = null;
+    res.render('layout', {initProps:{user:false,recovery:true,code:user ? req.params.code : false}});
+  } catch {
+    res.status(503).send('Unable to check this link. Please try again.');
+  }
+});
+
+app.post('/resetNameCheck', async function (req, res) {
+  const {username,code,password} = req.body;
+  const invalid = () => res.send({error:invalidRecovery});
+  if (typeof username !== 'string' || !username) return invalid();
+  try {
+    const user = await recoveryAccount(code);
+    if (!user) return invalid();
+    const users = db.collection('users');
+    // Recheck expiry and attempts at the write, including time spent hashing.
+    const guard = () => ({_id:user._id,username:user.username,recoveryLinks:{$elemMatch:activeLink(code)}});
+    if (username.toLowerCase() !== user.username.toLowerCase()) {
+      const result = await users.findOneAndUpdate(guard(), {$inc:{'recoveryLinks.$.attempts':1}},
+        {returnDocument:'after',projection:{recoveryLinks:1}});
+      if (!result) return invalid();
+      const link = result.recoveryLinks.find(item => item.digest === linkDigest(code));
+      return res.send({error:false,attempt:link.attempts});
+    }
+    if (password === undefined) return res.send({error:false,verify:true});
+    if (typeof password !== 'string') return invalid();
+    const error = pool.passwordValidate(password);
+    if (error) return res.send({error});
+    const hash = await bcrypt.hash(password,10);
+    // One document, one winner, even for two different links for this user.
+    const result = await users.updateOne(guard(), {
+      $set:{password:hash,keyPublic:null,keyPrivate:null},
+      $unset:{recoveryLinks:1}, $inc:{sessionVersion:1}
     });
-  });
-});
-
-// use password recovery code/link, VIEW
-app.get('/~recovery/:code', function (req, res) {
-  var errMsg = "recovery pageload error";
-  //if (req.session.user) { 'you are accessing this recovery page, but you seem to aleady be signed in...erm what?'}
-  req.session.user = null;
-  dbReadOneByID(req, res, errMsg, 'resetCodes', req.params.code, null, function (code) {
-    if (!code) {
-      return res.render('layout', {initProps:{user:false, recovery:true, code: false}});
-    } else {
-      var now = new Date();
-      if ((now - code.creationTime) > 4000000) {  // code is too old, delete
-        dbDeleteByID(req, res, errMsg, 'resetCodes', code._id, function () {
-          return res.render('layout', {initProps:{user:false, recovery:true, code: false}});
-        });
-      } else {
-        return res.render('layout', {initProps:{user:false, recovery:true, code: code._id}});
-      }
-    }
-  });
-});
-
-// recovery verify username/change pass
-app.post('/resetNameCheck', function (req, res) {
-  var errMsg = "password reset request error<br><br>";
-  if (!req.body.username || !req.body.code) {return sendError(req, res, errMsg+"malformed request")}
-  dbReadOneByID(req, res, errMsg, 'resetCodes', req.body.code, null, function (code) {
-    if (!code) {return sendError(req, res, errMsg+'code not found');}
-    else {
-      var now = new Date();
-      if ((now - code.creationTime) > 5000000) {  // code is too old, delete
-        dbDeleteByID(req, res, errMsg, 'resetCodes', code._id, function () {
-          return sendError(req, res, errMsg+'code has expired');
-        });
-      } else {
-        bcrypt.compare(req.body.username.toLowerCase(), code.username, function(err, isMatch) {
-          if (err) {return sendError(req, res, errMsg+err);}
-          else if (isMatch) {
-            if (req.body.password) {
-              var y = pool.passwordValidate(req.body.password);
-              if (y) {return res.send({error: errMsg+y});}
-              else {
-                bcrypt.hash(req.body.password, 10, function(err, passHash){
-                  if (err) {return sendError(req, res, errMsg+err);}
-
-                  getUserIdFromName(req, res, errMsg, req.body.username, function (userID) {
-                    if (!userID) {return sendError(req, res, errMsg+"user not found");}
-
-                    // keys are tied to pass, clear keys, new keys created on sign in
-
-                    var userObj = {password: passHash, keyPublic:null, keyPrivate:null};
-                    revokeSessions(req, res, userID, userObj, function () {
-                      dbDeleteByID(req, res, errMsg, 'resetCodes', code._id, function () {
-                        return res.send({error: false, victory:true});
-                      });
-                    });
-                  });
-                });
-              }
-            } else {res.send({error: false, verify:true});}  //victory state
-          } else {
-            code.attempts++;
-            if (code.attempts === 5) {
-              dbDeleteByID(req, res, errMsg, 'resetCodes', code._id, function () {
-                res.send({error: false, attempt:5});     // total fail state
-              });
-            } else {
-              var attempt = code.attempts;
-
-              dbWriteByID(req, res, errMsg, 'resetCodes', code._id, code, function (err) {
-
-                res.send({error: false, attempt:attempt});  //fail state
-              });
-            }
-          }
-        });
-      }
-    }
-  });
+    if (!result.matchedCount) return invalid();
+    res.send({error:false,victory:true});
+  } catch {
+    sendError(req, res, 'Unable to check recovery. Please try again.');
+  }
 });
 
 // VIEW about page for site
@@ -4172,6 +4156,7 @@ app.get('/~getAllMyData', function(req, res) {
   res.set('Cache-Control', 'no-store');
   var errMsg = "error getting all the data<br><br>"
   readCurrentUser(req, res, errMsg, {}, function (user) {
+    delete user.recoveryLinks;
     return res.send(user);
   });
 });
