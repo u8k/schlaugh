@@ -760,10 +760,59 @@ a, a.visited {
 }
 
 .color-button {
-  width: 60px;
+  width: 5.5em;
   text-align: center;
   cursor: pointer;
   height: 22px;
+}
+
+#color-picker:not([hidden]) {
+  position: absolute;
+  bottom: 100%;
+  right: 10px;
+  display: flex;
+  gap: 8px;
+  padding: 6px;
+  background: inherit;
+  border-radius: 4px;
+  box-shadow: 0 0 4px;
+  touch-action: none;
+  user-select: none;
+}
+#color-palette, #color-brightness {
+  position: relative;
+  height: clamp(64px, 22vh, 110px);
+  cursor: crosshair;
+}
+#color-palette {
+  width: 181px;
+  background: linear-gradient(transparent, white),
+    linear-gradient(to right, red, yellow, lime, cyan, blue, magenta, red);
+}
+#color-brightness {
+  width: 24px;
+  background-image: linear-gradient(transparent, black);
+}
+#color-palette::after, #color-brightness::after {
+  content: "";
+  position: absolute;
+  top: var(--y);
+  left: var(--x, 50%);
+  transform: translate(-50%, -50%);
+  border: 2px solid white;
+  box-shadow: 0 0 0 1px black;
+  pointer-events: none;
+}
+#color-palette::after {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+#color-brightness::after {
+  width: 100%;
+}
+@media (max-height: 420px) and (min-width: 540px) {
+  #color-picker:not([hidden]) {right: 100%; bottom: 10px;}
 }
 
 button, .button {
@@ -780,12 +829,12 @@ button, .button {
   padding-bottom: 2.5px;
 }
 @media screen and (max-width: 500px) , screen and (max-height: 500px) {
-  button, .button, input, color-button, select, .footer-button {font-size: 1.2em;}
+  button, .button, input, select, .footer-button {font-size: 1.2em;}
   .author-button {width: 140px;}
   .collapse-button-top, .collapse-button-bottom {font-size: 20px;}
   .collapse-button-top {top: -4px;}
   .collapse-button-bottom, .expand-all-bot-button {bottom: -3px;}
-  .color-button {width: 75px; height: 28px;}
+  .color-button {height: 28px;}
   .footer-button {height: 29px;}
 }
 

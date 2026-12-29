@@ -116,7 +116,7 @@ var saveAppearance = function () {
       $('save-appearance2').classList.add('removed');
       $('save-appearance3').classList.add('removed');
       $('revert-appearance2').classList.add('removed');
-      $('revert-appearance3').classList.add('removed');
+      $('revert-appearance3').classList.add('hidden');
     });
   }
 }
@@ -125,7 +125,6 @@ var revertAppearance = function () {
   for (var prop in glo.newSettings.colors) {
     if (glo.newSettings.colors.hasOwnProperty(prop)) {
       changeColor(glo.settings.colors[prop], prop);
-      $(prop+'-color-button2').jscolor.fromString(String(glo.settings.colors[prop]).slice(1));
       delete glo.newSettings.colors[prop];
     }
   }
@@ -140,7 +139,7 @@ var revertAppearance = function () {
   $('save-appearance2').classList.add('removed');
   $('save-appearance3').classList.add('removed');
   $('revert-appearance2').classList.add('removed');
-  $('revert-appearance3').classList.add('removed');
+  $('revert-appearance3').classList.add('hidden');
   $('sign-to-save2').classList.add('removed');
   $('sign-to-save3').classList.add('removed');
 }
@@ -157,7 +156,131 @@ var getStyleSheet = function () {
   return sheet;
 }
 
+var colorHex = function (value) {
+  if (typeof value !== "string") {return;}
+  var hex = value.trim().replace(/^#/, '');
+  if (/^[0-9a-f]{3}$/i.test(hex)) {hex = hex.replace(/./g, '$&$&');}
+  if (/^[0-9a-f]{6}$/i.test(hex)) {return hex.toUpperCase();}
+  var rgb = value.trim().match(/^rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)$/i);
+  if (rgb) {return rgbHex(rgb.slice(1).map(Number));}
+}
+
+var rgbHex = function (rgb) {
+  return rgb.map(function (channel) {
+    return Math.min(255, Math.round(channel)).toString(16).padStart(2, '0');
+  }).join('').toUpperCase();
+}
+
+var hexRgb = function (hex) {
+  return hex.match(/../g).map(channel => parseInt(channel, 16));
+}
+
+var paintColorField = function (field, hex) {
+  field.dataset.hex = hex;
+  field.style.backgroundColor = '#' + hex;
+  var [r, g, b] = hexRgb(hex);
+  field.style.color = 0.213*r + 0.715*g + 0.072*b > 127.5 ? 'black' : 'white';
+}
+
+var initColorPicker = function () {
+  var picker = $('color-picker');
+  var palette = $('color-palette');
+  var brightness = $('color-brightness');
+  var field, hue, saturation, value;
+
+  // Hue runs from 0 to 6 across the six segments of the rainbow.
+  function rgb(level) {
+    return [5, 3, 1].map(function (offset) {
+      var k = (hue + offset) % 6;
+      return 255 * level * (1 - saturation * Math.max(0, Math.min(k, 4-k, 1)));
+    });
+  }
+
+  function draw() {
+    palette.style.setProperty('--x', hue / 6 * 100 + '%');
+    palette.style.setProperty('--y', (1 - saturation) * 100 + '%');
+    brightness.style.backgroundColor = '#' + rgbHex(rgb(1));
+    brightness.style.setProperty('--y', (1 - value) * 100 + '%');
+  }
+
+  function readColor(hex) {
+    var [r, g, b] = hexRgb(hex);
+    var max = Math.max(r, g, b);
+    var delta = max - Math.min(r, g, b);
+    hue = 0;
+    if (delta) {
+      if (max === r) {hue = ((g-b) / delta + 6) % 6;}
+      else if (max === g) {hue = (b-r) / delta + 2;}
+      else {hue = (r-g) / delta + 4;}
+    }
+    saturation = max ? delta / max : 0;
+    value = max / 255;
+    draw();
+  }
+
+  function preview(hex) {
+    if (field.dataset.hex === hex) {return;}
+    selectColor('#' + hex, field.name);
+  }
+
+  document.querySelectorAll('.color-button').forEach(function (input) {
+    input.onfocus = input.onclick = function () {
+      field = input;
+      readColor(field.dataset.hex);
+      picker.hidden = false;
+    };
+    input.oninput = function () {
+      var hex = colorHex(input.value);
+      if (hex) {
+        readColor(hex);
+        preview(hex);
+      }
+    };
+    input.onblur = function () {
+      input.value = input.dataset.hex;
+      picker.hidden = true;
+    };
+    input.onkeydown = function (event) {
+      if (event.key === 'Escape' || event.key === 'Enter') {input.blur();}
+    };
+  });
+
+  function drag(event) {
+    var rect = event.currentTarget.getBoundingClientRect();
+    var level = Math.max(0, Math.min(1, (rect.bottom - event.clientY) / rect.height));
+    if (event.currentTarget === palette) {
+      hue = 6 * Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+      saturation = level;
+      if (!value) {value = 1;}
+    } else {
+      value = level;
+    }
+    draw();
+    field.value = rgbHex(rgb(value));
+    preview(field.value);
+  }
+
+  [palette, brightness].forEach(function (control) {
+    control.onpointerdown = function (event) {
+      if (event.button !== 0) {return;}
+      event.preventDefault(); // Keep focus in the hex field while dragging.
+      control.setPointerCapture(event.pointerId);
+      drag(event);
+    };
+    control.onpointermove = function (event) {
+      if (control.hasPointerCapture(event.pointerId)) {drag(event);}
+    };
+  });
+}
+
 var changeColor = function (colorCode, type) {          // makes the new CSS rule
+  var field = $(type + '-color-button2');
+  var hex = colorHex(colorCode);
+  if (field && hex) {
+    // Leave shorthand and partial edits alone until the field loses focus.
+    if (field !== document.activeElement) {field.value = hex;}
+    paintColorField(field, hex);
+  }
   var sheet = getStyleSheet();
   if (!sheet) {return;}
 
@@ -281,10 +404,6 @@ var changeFont = function (value, attribute) {          // makes the new CSS rul
 }
 
 var selectColor = function (colorCode, type) {
-  colorCode = String(colorCode);
-  if (colorCode.slice(0,3) !== "rgb" && colorCode.slice(0,1) !== "#") {
-    colorCode = "#"+colorCode;
-  }
   changeColor(colorCode, type);
   _npa(['glo', 'newSettings', 'colors', type], colorCode);
   if (glo.username) {
@@ -296,7 +415,7 @@ var selectColor = function (colorCode, type) {
     $('sign-to-save3').classList.remove('removed');
   }
   $('revert-appearance2').classList.remove('removed');
-  $('revert-appearance3').classList.remove('removed');
+  $('revert-appearance3').classList.remove('hidden');
   $('preset-select').value = "custom";
   glo.newSettings.preset = "custom";
 }
@@ -314,7 +433,7 @@ var selectFont = function (elem, prop) {
       $('sign-to-save3').classList.remove('removed');
     }
     $('revert-appearance2').classList.remove('removed');
-    $('revert-appearance3').classList.remove('removed');
+    $('revert-appearance3').classList.remove('hidden');
   } else if (value === "*more*") {
 
   }
@@ -339,7 +458,7 @@ var themeSelect = function (elem) {
       $('sign-to-save3').classList.remove('removed');
     }
     $('revert-appearance2').classList.remove('removed');
-    $('revert-appearance3').classList.remove('removed');
+    $('revert-appearance3').classList.remove('hidden');
   }
 }
 
@@ -6603,7 +6722,7 @@ var parseUserData = function (data) { // also sets glos and does some init "stuf
     $('sign-to-save2').classList.add('removed');
     $('sign-to-save3').classList.add('removed');
     $('revert-appearance2').classList.add('removed');
-    $('revert-appearance3').classList.add('removed');
+    $('revert-appearance3').classList.add('hidden');
 
     $("save-tag-form").classList.remove("removed");
     $("saved-tags-list").classList.remove("removed");
@@ -6679,61 +6798,44 @@ var setSchlaunquerReminder = function (fromSettings) {
 }
 
 var setAppearance = function () {
-  if (!$('postBackground-color-button2').jscolor) { // this is a hack to make sure jsColor has loaded
-    setTimeout(function () {
-      setAppearance();
-    }, 10);
-  } else {
-    loadThemesFromBank();
-    loadFontsFromBank();
-    var defaultTheme = 'lorelei';
-    // detect if browser is set to prefer dark mode
-    if ( window.matchMedia('(prefers-color-scheme: dark)').matches) {
-      defaultTheme = 'slate';
-    }
-    glo.newSettings = {colors:{}}
-    if (!glo.settings) {glo.settings = {};}
-    if (!glo.settings.colors) {glo.settings.colors = {};}
-
-    var colorProps = ['postBackground', 'text', 'linkText', 'background'];
-    for (var i = 0; i < colorProps.length; i++) {
-      if (!glo.settings.colors[colorProps[i]]) {
-        glo.settings.colors[colorProps[i]] = themeBank[defaultTheme][colorProps[i]];
-      }
-    }
-    changeAllColors(glo.settings.colors);
-    //
-    var props = [['font-family', "Roboto"], ['font-size', '16px'], ['line-height', 1.25], ['letter-spacing', '0px'],['max-width',"1000"]];
-    for (var i = 0; i < props.length; i++) {
-      if (!glo.settings[props[i][0]]) {
-        glo.settings[props[i][0]] = props[i][1];
-      }
-      changeFont(glo.settings[props[i][0]], props[i][0]);
-      $(props[i][0]+'-select').value = glo.settings[props[i][0]];
-    }
-    //
-    if (!glo.settings.preset) {
-      glo.settings.preset = defaultTheme;
-    }
-    $('preset-select').value = glo.settings.preset;
+  loadThemesFromBank();
+  loadFontsFromBank();
+  var defaultTheme = 'lorelei';
+  // detect if browser is set to prefer dark mode
+  if ( window.matchMedia('(prefers-color-scheme: dark)').matches) {
+    defaultTheme = 'slate';
   }
+  glo.newSettings = {colors:{}}
+  if (!glo.settings) {glo.settings = {};}
+  if (!glo.settings.colors) {glo.settings.colors = {};}
+
+  var colorProps = ['postBackground', 'text', 'linkText', 'background'];
+  for (var i = 0; i < colorProps.length; i++) {
+    if (!glo.settings.colors[colorProps[i]]) {
+      glo.settings.colors[colorProps[i]] = themeBank[defaultTheme][colorProps[i]];
+    }
+  }
+  changeAllColors(glo.settings.colors);
+  //
+  var props = [['font-family', "Roboto"], ['font-size', '16px'], ['line-height', 1.25], ['letter-spacing', '0px'],['max-width',"1000"]];
+  for (var i = 0; i < props.length; i++) {
+    if (!glo.settings[props[i][0]]) {
+      glo.settings[props[i][0]] = props[i][1];
+    }
+    changeFont(glo.settings[props[i][0]], props[i][0]);
+    $(props[i][0]+'-select').value = glo.settings[props[i][0]];
+  }
+  //
+  if (!glo.settings.preset) {
+    glo.settings.preset = defaultTheme;
+  }
+  $('preset-select').value = glo.settings.preset;
 }
 
-var changeAllColors = function (colorObject, init) {
+var changeAllColors = function (colorObject) {
   for (var prop in colorObject) {
     if (colorObject.hasOwnProperty(prop)) {
       changeColor(colorObject[prop], prop);
-      if (!init) {
-        // set button
-        if (colorObject[prop][0] === '#') {
-          //$(prop+'-color-button').jscolor.fromString(String(colorObject[prop]).slice(1));
-          $(prop+'-color-button2').jscolor.fromString(String(colorObject[prop]).slice(1));
-        } else {
-          var arr = colorObject[prop].slice(4,-1).replace(/ /g, '').split(",");
-          //$(prop+'-color-button').jscolor.fromRGB(Number(arr[0]),Number(arr[1]),Number(arr[2]));
-          $(prop+'-color-button2').jscolor.fromRGB(Number(arr[0]),Number(arr[1]),Number(arr[2]));
-        }
-      }
     }
   }
 }
