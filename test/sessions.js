@@ -1,5 +1,4 @@
-// Run with Node 24 from the repo root with the local Docker MongoDB running:
-// node test/sessions.js
+// Run with docker compose exec app node test/sessions.js or Node 24 and local MongoDB.
 const assert = require('node:assert/strict');
 const {MongoClient, Collection} = require('mongodb');
 const bcrypt = require('bcryptjs');
@@ -8,7 +7,8 @@ const cookieSession = require('cookie-session');
 const {randomUUID} = require('node:crypto');
 
 // Use an isolated database and ephemeral HTTP listener, never the configured app DB.
-const client = new MongoClient('mongodb://127.0.0.1:27017', {serverSelectionTimeoutMS:3000});
+const host = process.env.TEST_MONGO_HOST || '127.0.0.1';
+const client = new MongoClient('mongodb://' + host + ':27017', {serverSelectionTimeoutMS:3000});
 const db = client.db('session_test_' + randomUUID().replaceAll('-', ''));
 const env = process.env;
 delete env.MONGO_DB_KEY;
@@ -139,7 +139,7 @@ async function testPasswordChange(cookie, _id) {
 
   let oldPass = account.password;
   let changed;
-  for (const newPass of ['another-password','final-password']) {
+  for (const newPass of ['another-😞<>"é','final-password']) {
     const start = await request('/changePasswordStart', cookie, {oldPass,newPass});
     assert.deepEqual(Object.keys(start.json).sort(), ['error','key']);
     if (!changed) {
@@ -376,8 +376,21 @@ async function run() {
   await db.collection('dbStats').insertMany([0,-1,-2].map(d => ({_id:require('../public/pool').getCurDate(d)})));
   await testPrivacyButton();
   await page('', false);
+  const validate = require('../public/pool').passwordValidate;
+  assert.match(validate('abcdef😞'), /at least 8/);
+  assert.match(validate('Password123'), /I'VE HEARD THAT ONE BEFORE/);
+  assert.equal(validate('a<>é "😞!'), false);
+  assert.equal(validate('😞'.repeat(18)), false);
+  assert.ok(validate('😞'.repeat(18)+'x'));
+  await assert.rejects(request('/register', '', {...account,password:'123'}), /at least 8/);
   const first = (await request('/register', '', account)).cookie;
   await page(first, true);
+  // Simulate an account created before the minimum length was introduced.
+  const accounts = db.collection('users');
+  const existing = await accounts.findOne({username:account.username});
+  await accounts.updateOne({_id:existing._id}, {$set:{password:await bcrypt.hash('123', 10)}});
+  await page((await request('/login', '', {...account,password:'123'})).cookie, true);
+  await accounts.updateOne({_id:existing._id}, {$set:{password:existing.password}});
   const second = (await request('/login', '', account)).cookie;
   const singleLogout = await request('/~logout', second, {});
   assert.match(singleLogout.cookies[0], /1970/);

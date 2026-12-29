@@ -3523,9 +3523,7 @@ app.post('/passResetRequest', async function (req, res) {
       await sendResendEmail({
         to:email, from:'noreply@schlaugh.com', subject:'schlaugh account recovery',
         html:'<a href="'+url+'">click here to reset your schlaugh password</a><br><br>'+
-          'or paste this link into your browser: '+url+'<br><br>'+
-          'This link expires in one hour. If you did not request a reset, ignore this email. '+
-          'Keep this link private. For assistance contact staff@schlaugh.com.'
+          'or paste the following link into your browser: schlaugh.com/~recovery/'+code+'<br><br>If you did not request a password reset for your schlaugh account, then kindly do nothing at all and the reset link will shortly be deactivated.<br><br>please do not reply to this email, or otherwise allow anyone to see its contents, as the reset link is a powerful secret. But if you need additional assistance accessing your account please do contact staff@schlaugh.com'
       });
     } catch {
       await users.updateOne({_id:user._id}, {$pull:{[today]:new Date(now)}});

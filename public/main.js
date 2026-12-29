@@ -851,7 +851,7 @@ var ajaxCall = function(url, method, data, callback, shushError) {
         if (json.error) {uiAlert(json.error);}
         else {if (callback) {callback(json);}}
       } else if (this.status === 413 && !shushError) {
-        uiAlert("this request was too large to save (256 KiB limit). please copy any unsaved writing before shortening it and trying again.");
+        uiAlert("POST TOO BIG<br><br>try writing a shorter one?<br><br>(if you believe you were using schlaugh legitimately and weren't just trolling/looking for the length limit, talk to @staff about it)");
       } else {
         if (!shushError) {
           uiAlert("error, sorry!<br><br>unethical response from server, please show this to staff<br><br>"+url+"<br>"+this.statusText+"<br>"+this.responseText)
@@ -6351,7 +6351,8 @@ var login = function() {
     username: $('in-name-input').value.toLowerCase(),
     password: $('in-pass-input').value,
   }
-  var invalid = nameAndPassValidation(data);
+  var invalid = pool.userNameValidate(data.username);
+  if (!data.password) {return uiAlert('empty string is not a valid password, sorry');}
   if (invalid) {return uiAlert(invalid);}
   //
   signIn('/login', data, function () {
@@ -6976,6 +6977,8 @@ var changePassword = function () {
     uiAlert("must be same same");
   }
   else {
+    var error = pool.passwordValidate($("password-change1").value);
+    if (error) {return uiAlert(error);}
     verify("this may take a moment. And will require a refresh(so just like don't have any unsaved text sitting in an editor)<br><br>is that alright?", "go ahead", "maybe later", function (resp) {
       if (!resp) {return;}
       else {
@@ -7035,6 +7038,8 @@ var submitRecoveryName = function () {
   var data = {username: $("username-recovery").value, code: glo.resetCode,}
   if ($("password-recovery1").value !== "" && $("password-recovery2").value !== "") {
     if ($("password-recovery1").value === $("password-recovery2").value) {
+      var error = pool.passwordValidate($("password-recovery1").value);
+      if (error) {return uiAlert(error);}
       verify("final warning:<br><br>by resetting your password you are losing access to your messaging history. Only do this if you are sure there is no way you will ever figure out what your password was. Or if you just don't care about your old messages.<br><br>Go ahead and reset password?", 'yes', 'no', function (resp) {
         if (!resp) {return;}
         else {

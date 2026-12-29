@@ -31,17 +31,24 @@
     else {return false;}  // false indicates good, no problems
   }
 
+  const commonPasswords = new Set([
+    'password', 'password1', 'password123', 'password!', 'p@ssword', 'p@ssw0rd',
+    '12345678', '123456789', '1234567890', '87654321', '11111111', '00000000',
+    'qwertyuiop', 'qwerty123', 'qwerty12', 'abc12345', 'iloveyou', 'letmein1',
+    'admin123', 'welcome1', 'schlaugh'
+  ]);
+
+  // Only for new passwords. Existing accounts can still sign in.
   exports.passwordValidate = function (x) {
-    if (x === "") {
-      return "empty string is not a valid password, sorry"
+    if (typeof x !== 'string' || Array.from(x).length < 8) {
+      return "oh gosh i'm really sorry about this but unfortunately your password must be at least 8 characters long to ride this ride 😞";
     }
-    if (x.length > 40) {
-      return 'password is too long';
+    // bcrypt only uses the first 72 UTF-8 bytes.
+    if (new TextEncoder().encode(x).length > 72) return 'password is too long';
+    if (!x.trim() || commonPasswords.has(x.trim().toLowerCase())) {
+      return "I'VE HEARD THAT ONE BEFORE<br><br>idk maybe try something other than one of the most commonly used passwords";
     }
-    if (/[^ a-zA-Z0-9-_!@#$%&*?]/.test(x)) {
-      return 'invalid password<br><br> valid characters include letters(upper and lowercase), numbers, spaces, and the following special characters: -_!@#$%&*?';
-    }
-    else {return false;}  // false indicates good, no problems
+    return false;
   }
 
   exports.getCurDate = function (minusDays) {
