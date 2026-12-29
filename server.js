@@ -10,7 +10,6 @@ var enforce = require('express-sslify');
 var RSS = require('rss');
 var pool = require('./public/pool.js');
 var schlaunquer = require('./public/schlaunquer.js');
-var adminB = require('./public/adminB.js');
 var BSON = require('mongodb').BSON;
 const {randomBytes, createHash} = require('node:crypto');
 
@@ -49,9 +48,39 @@ var app = express();
 app.set('views', path.join(__dirname, 'views'));
 app.set('view engine', 'ejs');
 
+// heroku terminates TLS at its router, so the dyno itself only ever sees plain
+// http. without this, req.protocol is never "https", and a secure cookie is then
+// silently NOT SET AT ALL: no error, no log, users just never stay logged in
+app.set('trust proxy', 1);
+
+// Cover static assets and early error responses as well as rendered pages.
+app.disable('x-powered-by');
+app.use(function (req, res, next) {
+  res.set({
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'SAMEORIGIN',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=()'
+  });
+  if (!devMode && req.secure) {
+    res.set('Strict-Transport-Security', 'max-age=31536000');
+  }
+  next();
+});
+if (!devMode) {
+  app.use(enforce.HTTPS({trustProtoHeader:true}));
+}
+
+// Trust configured browser origins, never a request's Host or forwarded headers.
+const postOrigins = new Set(devMode
+  ? ['http://localhost:' + (process.env.PORT || 3000), 'http://127.0.0.1:' + (process.env.PORT || 3000)]
+  : ['https://www.schlaugh.com', 'https://schlaugh.com']);
+
 // All POSTs use JSON, including requests with an empty object.
 app.use(function (req, res, next) {
-  if (req.method === 'POST' && !req.is('application/json')) {
+  if (req.method !== 'POST') return next();
+  if (!postOrigins.has(req.get('Origin'))) return res.status(403).end();
+  if (!req.is('application/json')) {
     return res.status(415).json({error:'Expected application/json.'});
   }
   next();
@@ -69,11 +98,6 @@ app.use(function (err, req, res, next) {
 
 // Set Public Folder
 app.use(express.static(path.join(__dirname, 'public')));
-
-// heroku terminates TLS at its router, so the dyno itself only ever sees plain
-// http. without this, req.protocol is never "https", and a secure cookie is then
-// silently NOT SET AT ALL: no error, no log, users just never stay logged in
-app.set('trust proxy', 1);
 
 var sessionKey = ['SECRETSECRETIVEGOTTASECRET'];
 if (process.env.COOKIE_SESSION_KEY) {
@@ -94,12 +118,6 @@ app.use(session({
   secure: !devMode,
 }))
 
-
-// enforce https, "trustProtoHeader" is because heroku proxy
-// hack to make it not enforce https on localDev
-if (!devMode) {
-  app.use(enforce.HTTPS({ trustProtoHeader: true }));
-}
 
 function startSession(req, id, version = 0) {
   const now = Date.now();
@@ -4149,12 +4167,42 @@ app.get('/:author/~rss', function (req, res) {
 });
 
 
-//
+// Select account content at the database boundary. New account and settings
+// fields stay private unless deliberately added here.
+const exportFields = [
+  '_id', 'username', 'accountCreatedOn', 'bio', 'iconURI', 'allowIndexing',
+  'posts', 'postList', 'postListPending', 'drafts', 'pendingUpdates.updates', 'customURLs',
+  'following', 'muted', 'bookmarks', 'savedTags', 'collapsed', 'games.schlaunquer',
+  'inbox.threads', 'inbox.list', 'inbox.updatedOn', 'inbox.pending',
+  ...['colors', 'font', 'preset', 'font-family', 'font-size', 'line-height',
+    'letter-spacing', 'max-width', 'postsPerPage', ...Object.keys(toggleableSettings)]
+    .map(name => 'settings.' + name)
+];
+
 app.get('/~getAllMyData', function(req, res) {
   res.set('Cache-Control', 'no-store');
-  var errMsg = "error getting all the data<br><br>"
-  readCurrentUser(req, res, errMsg, {}, function (user) {
-    delete user.recoveryLinks;
+  var errMsg = "error getting all the data<br><br>";
+  readCurrentUser(req, res, errMsg, {list:exportFields}, function (user) {
+    if (user.inbox) {
+      // Apply the same delivery boundary as /getInbox without writing back.
+      const box = user.inbox;
+      // Older accounts may have only part of the current inbox structure.
+      box.list ??= [];
+      box.threads ??= {};
+      box.pending ??= {};
+      bumpThreadList(box);
+      const today = pool.getCurDate();
+      const threads = {};
+      for (const id of box.list) {
+        const conversation = box.threads[id];
+        if (!conversation || !Array.isArray(conversation.thread)) continue;
+        const {name, unread, blocking, thread} = conversation;
+        threads[id] = {name, unread, blocking, thread:thread
+          .filter(message => !message.inbound || message.date <= today)
+          .map(({inbound, date, body}) => ({inbound, date, body}))};
+      }
+      user.inbox = {list:box.list, threads};
+    }
     return res.send(user);
   });
 });

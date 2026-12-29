@@ -24,6 +24,8 @@ require('resend').Resend.prototype.post = async function(path, payload) {
   return {data:{id:randomUUID()},error:null};
 };
 env.SCHLAUGH_DEV = 'true';
+env.PORT = '3000';
+const origin = 'http://localhost:3000';
 env.COOKIE_SESSION_KEY = randomUUID();
 const listen = express.application.listen;
 let server;
@@ -45,7 +47,7 @@ Date.now = () => now;
 
 async function request(path, cookie = '', data, target = server) {
   const response = await fetch('http://127.0.0.1:' + target.address().port + path, {
-    headers: {cookie, 'Content-Type':'application/json'},
+    headers: {cookie, origin, 'Content-Type':'application/json'},
     method: data ? 'POST' : 'GET', body:JSON.stringify(data), signal:AbortSignal.timeout(5000)
   });
   const cookies = response.headers.getSetCookie();
@@ -173,13 +175,41 @@ async function testPasswordChange(cookie, _id) {
   return changed;
 }
 
+function checkHeaders(response, referrer = 'strict-origin-when-cross-origin') {
+  const headers = response.headers;
+  assert.equal(headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(headers.get('x-frame-options'), 'SAMEORIGIN');
+  assert.equal(headers.get('referrer-policy'), referrer);
+  assert.equal(headers.get('permissions-policy'), 'camera=(), microphone=(), geolocation=()');
+  assert.equal(headers.get('strict-transport-security'), null); // local HTTP
+  assert.equal(headers.get('x-powered-by'), null);
+}
+
+async function testHeaders() {
+  const root = 'http://127.0.0.1:' + server.address().port;
+  for (const path of ['/main.js', '/main.css', '/~settings', '/~recovery/invalid']) {
+    const response = await fetch(root + path);
+    await response.text();
+    assert.equal(response.status, 200, path);
+    checkHeaders(response, path.startsWith('/~recovery/') ? 'no-referrer' : undefined);
+  }
+}
+
 async function testPostFormat() {
   const url = 'http://127.0.0.1:' + server.address().port + '/~logout';
-  async function check(type, body, expected) {
-    const response = await fetch(url, {method:'POST', headers:type ? {'Content-Type':type} : {}, body});
+  async function check(type, body, expected, source = origin) {
+    const headers = type ? {'Content-Type':type} : {};
+    if (source !== null) headers.origin = source;
+    const response = await fetch(url, {method:'POST', headers, body});
     await response.text();
     assert.equal(response.status, expected);
+    checkHeaders(response);
   }
+  for (const source of [null, 'null', 'https://www.schlaugh.com', 'http://localhost:3001',
+    'http://localhost.example.com:3000', 'https://example.com']) {
+    await check('application/json', '{}', 403, source);
+  }
+  await check('application/json', '{}', 200, 'http://127.0.0.1:3000');
   await check('application/x-www-form-urlencoded', 'a=b', 415);
   await check('text/plain', '{}', 415);
   await check(null, Buffer.from('{}'), 415);
@@ -189,6 +219,40 @@ async function testPostFormat() {
   await check('application/json; charset=utf-8', maxBody, 200);
   await check('application/json', maxBody+' ', 413);
   console.log('Passed POST content type and size checks');
+}
+
+async function testExport(cookie, _id) {
+  const users = db.collection('users');
+  const original = await users.findOne({_id});
+  const today = require('../public/pool').getCurDate;
+  const delivered = {inbound:true, date:today(), body:'received'};
+  const outgoing = {inbound:false, date:today(-1), body:'scheduled'};
+  const pending = {inbound:true, date:today(-1), body:'not delivered'};
+  try {
+    await users.updateOne({_id}, {$set:{
+      keyPrivate:'private', keyPublic:'public', recoveryLinks:[{digest:'secret'}],
+      isAdmin:true, messageWatchIDs:['staff'], futureField:true,
+      settings:{postsPerPage:12, recovery:{}, futureSetting:true},
+      posts:{[today()]:[{body:'my writing'}]}, drafts:[{body:'my draft'}],
+      inbox:{list:['friend'], updatedOn:today(), pending:{other:true}, threads:{
+        friend:{name:'friend', key:'key', thread:[delivered,pending,outgoing]},
+        other:{name:'other', thread:[pending]}
+      }}
+    }});
+    const data = await fetch('http://127.0.0.1:' + server.address().port + '/~getAllMyData', {headers:{cookie}});
+    assert.equal(data.headers.get('cache-control'),'no-store');
+    const result = await data.json();
+    assert.equal(result.username,account.username);
+    assert.equal(result.posts[today()][0].body,'my writing');
+    assert.equal(result.drafts[0].body,'my draft');
+    assert.deepEqual(result.settings,{postsPerPage:12});
+    assert.deepEqual(result.inbox,{list:['friend'],threads:{friend:{name:'friend',thread:[delivered,outgoing]}}});
+    for (const field of ['password','email','keyPrivate','keyPublic','sessionVersion','isAdmin',
+      'recoveryLinks','messageWatchIDs','futureField']) assert(!Object.hasOwn(result,field),field);
+    assert.deepEqual((await users.findOne({_id})).inbox.threads.friend.thread,[delivered,pending,outgoing]);
+  } finally {
+    await users.replaceOne({_id}, original);
+  }
 }
 
 async function testPostPrivacy(cookie, _id) {
@@ -322,7 +386,7 @@ async function testEmail(cookie, _id) {
   ]);
   const watch = userID => request('/admin/watchMessages',cookie,{userID});
   const denied = await fetch('http://127.0.0.1:'+server.address().port+'/admin/watchMessages',{
-    method:'POST',headers:{cookie,'Content-Type':'application/json'},body:JSON.stringify({userID:ids[0]})
+    method:'POST',headers:{cookie,origin,'Content-Type':'application/json'},body:JSON.stringify({userID:ids[0]})
   });
   await denied.text();
   assert.equal((await users.findOne({_id:admin})).messageWatchIDs,undefined);
@@ -374,6 +438,7 @@ async function run() {
   await testPostFormat();
   // Avoid concurrent first-use creation of the unrelated daily stats record.
   await db.collection('dbStats').insertMany([0,-1,-2].map(d => ({_id:require('../public/pool').getCurDate(d)})));
+  await testHeaders();
   await testPrivacyButton();
   await page('', false);
   const validate = require('../public/pool').passwordValidate;
@@ -414,9 +479,7 @@ async function run() {
   const user = await db.collection('users').findOne({username:account.username});
   await testPostPrivacy(first,user._id);
   await testConcurrentPrivacy(first,otherLogin,user._id);
-  const data = await fetch('http://127.0.0.1:' + server.address().port + '/~getAllMyData', {headers:{cookie:first}});
-  assert.equal(data.headers.get('cache-control'),'no-store');
-  assert.equal((await data.json()).username,account.username);
+  await testExport(first, user._id);
   const helper = express();
   helper.use(cookieSession({keys:[env.COOKIE_SESSION_KEY], name:'session'}));
   helper.get('/', (req,res) => { req.session.user = {_id:user._id}; res.end(); });
@@ -472,7 +535,7 @@ async function run() {
   await page(other, true);
   function poll(cookie, key) {
     return fetch('http://127.0.0.1:' + server.address().port + '/~pingPong', {
-      method:'POST', headers:{cookie, 'Content-Type':'application/json'}, signal:AbortSignal.timeout(5000),
+      method:'POST', headers:{cookie, origin, 'Content-Type':'application/json'}, signal:AbortSignal.timeout(5000),
       body:JSON.stringify({key,editorOpenElsewhere:false})
     }).then(r => r.json());
   }
