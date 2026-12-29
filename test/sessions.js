@@ -221,7 +221,7 @@ async function testPostFormat() {
   console.log('Passed POST content type and size checks');
 }
 
-async function testExport(cookie, _id) {
+async function testExport(cookie, _id, other) {
   const users = db.collection('users');
   const original = await users.findOne({_id});
   const today = require('../public/pool').getCurDate;
@@ -239,7 +239,11 @@ async function testExport(cookie, _id) {
         other:{name:'other', thread:[pending]}
       }}
     }});
-    const data = await fetch('http://127.0.0.1:' + server.address().port + '/~getAllMyData', {headers:{cookie}});
+    const url = 'http://127.0.0.1:' + server.address().port + '/~getAllMyData';
+    const download = cookie => fetch(url, {headers:{cookie}});
+    assert.equal((await fetch(url,{method:'HEAD',headers:{cookie}})).status,200);
+    const data = await download(cookie);
+    assert.equal(data.status,200);
     assert.equal(data.headers.get('cache-control'),'no-store');
     const result = await data.json();
     assert.equal(result.username,account.username);
@@ -248,10 +252,70 @@ async function testExport(cookie, _id) {
     assert.deepEqual(result.settings,{postsPerPage:12});
     assert.deepEqual(result.inbox,{list:['friend'],threads:{friend:{name:'friend',thread:[delivered,outgoing]}}});
     for (const field of ['password','email','keyPrivate','keyPublic','sessionVersion','isAdmin',
-      'recoveryLinks','messageWatchIDs','futureField']) assert(!Object.hasOwn(result,field),field);
+      'recoveryLinks','messageWatchIDs','futureField','exportDay','exportCount']) assert(!Object.hasOwn(result,field),field);
     assert.deepEqual((await users.findOne({_id})).inbox.threads.friend.thread,[delivered,pending,outgoing]);
+    const race = await Promise.all([download(cookie), download(other)]);
+    assert.deepEqual(race.map(r => r.status).sort(), [200,429]);
+    const denied = race.find(r => r.status === 429);
+    assert.equal(denied.headers.get('cache-control'),'no-store');
+    assert.ok(Number(denied.headers.get('retry-after')) > 0);
+    assert.match(await denied.text(), /woah there! Buddy.*\*third\* export/);
+    assert.equal((await race.find(r => r.status === 200).json()).exportCount,undefined);
+    assert.equal((await users.findOne({_id})).exportCount,2);
+    await users.updateOne({_id}, {$set:{exportDay:today(1)}});
+    const next = await download(other);
+    assert.equal((await next.json()).username,account.username);
+    assert.equal((await users.findOne({_id})).exportCount,1);
+    console.log('Passed export allowlist, concurrent quota and turnover checks');
   } finally {
     await users.replaceOne({_id}, original);
+  }
+}
+
+async function testBounds(cookie, _id) {
+  const initial = now;
+  const users = db.collection('users');
+  const original = await users.findOne({_id});
+  const today = require('../public/pool').getCurDate;
+  const postList = Array.from({length:25}, (_,i) => ({date:today(30-i),num:0}));
+  const posts = Object.fromEntries(postList.map(({date}) => [date,[{post_id:date,body:date,tags:{}}]]));
+  try {
+    await users.updateOne({_id}, {$set:{posts,postList,isAdmin:true,savedTags:[],following:[_id]}});
+    await request('/setPostsPerPage',cookie,{number:50});
+    assert.equal((await users.findOne({_id})).settings.postsPerPage,23);
+    const read = async data => (await request('/getPosts',cookie,data)).json;
+    const first = await read({postCode:'TFFT',author:String(_id),page:1,postsPerPage:50});
+    assert.equal(first.pages,2);
+    assert.equal(first.posts.length,23);
+    const date = postList[0].date;
+    const feed = () => read({postCode:'FFTF',date});
+    assert.equal((await feed()).posts[0].body,date);
+    const cache = async () => (await request('/admin/getPostCache',cookie,{})).json;
+    assert.equal((await cache())[date][_id].body,date);
+    // Two separately loaded documents exceed the cache budget together.
+    // Replace the large body after each read so the user stays below Mongo's limit.
+    const large = 'x'.repeat(8 * 1024 * 1024);
+    for (const item of postList.slice(1,3)) {
+      const path = 'posts.'+item.date+'.0.body';
+      await users.updateOne({_id}, {$set:{[path]:large}});
+      assert.equal((await read({postCode:'FFTF',date:item.date})).posts[0].body.length,large.length);
+      await users.updateOne({_id}, {$set:{[path]:item.date}});
+    }
+    assert.equal((await cache())[date],undefined);
+    assert.equal((await feed()).posts[0].body,date);
+    assert.equal((await cache())[date][_id].body,date);
+    await request('/makePostPrivate',cookie,{postData:{date,post_id:date,private:true}});
+    assert.equal((await cache())[date]?.[_id],undefined);
+    assert.equal((await feed()).posts.length,0);
+    await request('/~postEditorOpen',cookie,{key:'old',isEditorOpen:true});
+    now += 121000;
+    const fresh = await request('/~pingPong',cookie,{key:'fresh'});
+    assert.equal(fresh.json.editorOpenElsewhere,false);
+    assert.equal((await request('/admin/getSessions',cookie,{})).json[_id].old,undefined);
+    console.log('Passed pagination, eviction, cache invalidation and idle editor checks');
+  } finally {
+    now = initial;
+    await users.replaceOne({_id},original);
   }
 }
 
@@ -479,7 +543,8 @@ async function run() {
   const user = await db.collection('users').findOne({username:account.username});
   await testPostPrivacy(first,user._id);
   await testConcurrentPrivacy(first,otherLogin,user._id);
-  await testExport(first, user._id);
+  await testExport(first, user._id, otherLogin);
+  await testBounds(first, user._id);
   const helper = express();
   helper.use(cookieSession({keys:[env.COOKIE_SESSION_KEY], name:'session'}));
   helper.get('/', (req,res) => { req.session.user = {_id:user._id}; res.end(); });

@@ -215,21 +215,26 @@ var pushNewToPostlist = function (user) {  // pushes New pending posts to postli
   }
 }
 
-var userUpdateCache = {};
+const userUpdateCache = new Set();
+let updateDay;
 var checkForUserUpdates = function (req, res, errMsg, userID, callback) {  // pushes edits on OLD posts, BIO, and userPic
   var today = pool.getCurDate();
 
-  if (!userUpdateCache[today]) { userUpdateCache[today] = {}}
-  if (userUpdateCache[today][userID]) {
-    return callback();
-  } else {
-    userUpdateCache[today][userID] = true;
+  if (updateDay !== today) {
+    updateDay = today;
+    userUpdateCache.clear();
+    // Scheduled edits and profile changes can affect old feed entries too.
+    postCache.clear();
+    cachedBytes = 0;
   }
+  const id = String(userID);
+  if (userUpdateCache.has(id)) return callback();
 
   // first cursory DB fetch to see if updates are needed
   var props = ['postListUpdatedOn','pendingUpdates'];
   readUser(req, res, errMsg, userID, {list:props}, function (user) {
     if (!user) {return callback();}
+    if (updateDay === today && userUpdateCache.size < 20000) userUpdateCache.add(id);
     var updatesNeedsUpdate = false;
     var postListNeedsUpdate = false;
     // is postListUpdatedOn fresh?
@@ -1080,11 +1085,31 @@ var sendError = function (req, res, errMsg) {
   }
 }
 
-// grows forever, and would be a memory problem if heroku wasn't restarting everyday
-var postCache = {}
+// Bound both serialized post data and the overhead of small or negative entries.
+const postCache = new Map();
+const maxCacheBytes = 16 * 1024 * 1024;
+let cachedBytes = 0;
 
-var clearPostFromCache = function (date, userID) {
-  if (postCache[date]) {delete postCache[date][userID];}
+function clearPostFromCache(date, userID) {
+  const key = date + ':' + userID;
+  const entry = postCache.get(key);
+  if (entry) {
+    cachedBytes -= entry.bytes;
+    postCache.delete(key);
+  }
+}
+
+function cachePost(date, id, post) {
+  if (!pool.isStringValidDate(date)) return;
+  const bytes = post ? BSON.calculateObjectSize(post) : 0;
+  clearPostFromCache(date, id);
+  if (bytes > maxCacheBytes) return;
+  while (postCache.size >= 10000 || cachedBytes + bytes > maxCacheBytes) {
+    const oldest = postCache.values().next().value;
+    clearPostFromCache(oldest.date, oldest.id);
+  }
+  postCache.set(date + ':' + id, {date, id, post, bytes});
+  cachedBytes += bytes;
 }
 
 var postsFromAuthorListAndDate = function (req, res, errMsg, authorList, date, postRef, callback) {
@@ -1100,24 +1125,18 @@ var postsFromAuthorListAndDate = function (req, res, errMsg, authorList, date, p
   // for getting posts by following for main feed, and all posts with tag on date,
   checkMultiUsersForUpdates(req, res, errMsg, uniqueAuthors, function () {
 
-    if (!postCache[date]) { postCache[date] = {}}
-    var cache = postCache[date];
+    const cacheDay = updateDay;
     var filteredAuthorList = [];
     var posts = [];
-
-    for (var i = 0; i < uniqueAuthors.length; i++) {
-      if (cache[uniqueAuthors[i]] === undefined) {
-        filteredAuthorList.push(uniqueAuthors[i]);
-        
-      } else if (cache[uniqueAuthors[i]]) {
-        if (postRef[cache[uniqueAuthors[i]].post_id]) {
-          posts.push({post_id: cache[uniqueAuthors[i]].post_id,});
-        } else {
-          posts.push(cache[uniqueAuthors[i]]);
-        }
-      } // else it's not undefined and is falsey so do nothing, there is no post
+    for (const author of uniqueAuthors) {
+      const entry = postCache.get(date + ':' + author);
+      if (!entry) filteredAuthorList.push(author);
+      else if (entry.post) {
+        const post = entry.post;
+        posts.push(postRef[post.post_id] ? {post_id:post.post_id} : post);
+      }
     }
-    
+
     readMultiUsers(req, res, errMsg, filteredAuthorList, {list:['username', 'iconURI'], dates:[date]}, function (users) {      
       for (var i = 0; i < users.length; i++) {
         if (users[i].posts && users[i].posts[date]) {
@@ -1143,11 +1162,11 @@ var postsFromAuthorListAndDate = function (req, res, errMsg, authorList, date, p
                 url: users[i].posts[date][0].url,
               }
               posts.push(post);
-              cache[users[i]._id] = post;
+              if (cacheDay === updateDay) cachePost(date, users[i]._id, post);
             }
           }
         } else {
-          cache[users[i]._id] = false;
+          if (cacheDay === updateDay) cachePost(date, users[i]._id, false);
         }
       }
       return callback({ error:false, posts:posts, });
@@ -1706,7 +1725,11 @@ app.post('/admin/resetCodes', function(req, res) {
 
 app.post('/admin/getPostCache', function(req, res) {
   adminGate(req, res, function () {
-    return res.send(postCache);
+    const snapshot = Object.create(null);
+    for (const {date, id, post} of postCache.values()) {
+      (snapshot[date] ??= {})[id] = post;
+    }
+    return res.send(snapshot);
   });
 });
 
@@ -1801,10 +1824,10 @@ app.post('/admin/getSessions', function (req, res) {
       if (sessions.hasOwnProperty(id)) {
         obj[id] = {}
         for (var key in sessions[id]) {
-          if (sessions[id].hasOwnProperty(key)) {
+          if (Object.hasOwn(sessions[id], key)) {
             obj[id][key] = {isEditorOpen: sessions[id][key].isEditorOpen,}
             if (sessions[id][key].lastPing) {
-              obj[id][key].lastPing = sessions[id][key].lastPing.toString();
+              obj[id][key].lastPing = new Date(sessions[id][key].lastPing).toString();
             }
           };
         }
@@ -2288,7 +2311,20 @@ app.get('/~following', function (req, res) {
 });
 
 
-var sessions = {}
+const sessions = {};
+const editorIdleMs = 120000;
+
+function touchEditor(userID, key) {
+  const tabs = sessions[userID] ??= Object.create(null);
+  const tab = tabs[key] ??= {};
+  if (Date.now() - tab.lastPing > editorIdleMs) tab.isEditorOpen = false;
+  tab.lastPing = Date.now();
+  return tab;
+}
+
+function validEditorKey(key) {
+  return typeof key === 'string' && key.length > 0 && key.length <= 64;
+}
 const pollSignedOut = {error:"you've been signed out. copy any unsaved writing before refreshing to sign in again."};
 // check for pendingPost changes and openEditors
 app.post('/~pingPong', function(req, res) {
@@ -2296,41 +2332,45 @@ app.post('/~pingPong', function(req, res) {
     return res.send(pollSignedOut);
   }
   var errMsg = "failure to check for pendingPost update<br><br>";
-  if (!req.body || !req.body.key) {return sendError(req, res, errMsg+"malformed request 117");}
+  if (!req.body || !validEditorKey(req.body.key)) {return sendError(req, res, errMsg+"malformed request 117");}
   idScreen(req, res, errMsg, function (userID) {
     var frequency = 25; // seconds between pings
     //
-    if (!sessions[userID]) {sessions[userID] = {}}
-    if (!sessions[userID][req.body.key]) {sessions[userID][req.body.key] = {}}
+    const tab = touchEditor(userID, req.body.key);
     //
     var openEditorCount = clearGarbageAndCountEditors(userID);
     // have editors expired such that this client needs an update?
-    if ((req.body.editorOpenElsewhere && openEditorCount === 0) || (req.body.editorOpenElsewhere && openEditorCount === 1 && sessions[userID][req.body.key].isEditorOpen)) {
+    if ((req.body.editorOpenElsewhere && openEditorCount === 0) || (req.body.editorOpenElsewhere && openEditorCount === 1 && tab.isEditorOpen)) {
       return res.send({key:req.body.key, editorOpenElsewhere:false});
     } else if (req.body.editorOpenElsewhere === undefined) {              // init
-      if (openEditorCount > 1 || (openEditorCount === 1 && !sessions[userID][req.body.key].isEditorOpen)) {
+      if (openEditorCount > 1 || (openEditorCount === 1 && !tab.isEditorOpen)) {
         return res.send({key:req.body.key, editorOpenElsewhere:true});
       } else {
         return res.send({key:req.body.key, editorOpenElsewhere:false});
       }
     } else {
-      // freshen
-      sessions[userID][req.body.key].response = res;    // fudge, sometimes this line bugs, "Cannot set property 'response' of undefined" ????
-      sessions[userID][req.body.key].lastPing = new Date();
-      sessions[userID][req.body.key].timer = setTimeout(function () {
-        if (!res.headersSent) {return res.send({key:req.body.key});}
+      const key = req.body.key;
+      tab.response = res;
+      const timer = tab.timer = setTimeout(function () {
+        if (!res.headersSent && !res.destroyed) res.send({key});
       }, frequency*1000);
+      res.once('close', function () {
+        clearTimeout(timer);
+        if (tab.response === res) {
+          delete tab.response;
+          delete tab.timer;
+        }
+      });
     }
   });
 });
 
 var clearGarbageAndCountEditors = function (userID) {
   var count = 0;
+  const now = Date.now();
   for (var key in sessions[userID]) {
-    if (sessions[userID].hasOwnProperty(key)) {
-      // remove OLD JUNK
-      var now = new Date();
-      if ((now - sessions[userID][key].lastPing) > 120000) {  // if it's been > 2min since last ping
+    if (Object.hasOwn(sessions[userID], key)) {
+      if (now - sessions[userID][key].lastPing > editorIdleMs) {  // if it's been > 2min since last ping
         delete sessions[userID][key];
       } else if (sessions[userID][key].isEditorOpen) {
         count++;
@@ -2342,12 +2382,11 @@ var clearGarbageAndCountEditors = function (userID) {
 
 app.post('/~postEditorOpen', function(req, res) {
   var errMsg = "failure to update openEditor status<br><br>";
-  if (!req.body || !req.body.key) {return sendError(req, res, errMsg+"malformed request 118");}
+  if (!req.body || !validEditorKey(req.body.key)) {return sendError(req, res, errMsg+"malformed request 118");}
   idScreen(req, res, errMsg, function (userID) {
-    if (!sessions[userID]) {sessions[userID] = {}}
-    if (!sessions[userID][req.body.key]) {sessions[userID][req.body.key] = {}}
+    const tab = touchEditor(userID, req.body.key);
     //
-    sessions[userID][req.body.key].isEditorOpen = req.body.isEditorOpen;
+    tab.isEditorOpen = !!req.body.isEditorOpen;
     //
     pongAllClients(userID);
     res.send({error:false});
@@ -2358,7 +2397,7 @@ var pongAllClients = function (userID, activeKey, post) {
   const deliveries = [];
   var openEditorCount = clearGarbageAndCountEditors(userID);
   for (var key in sessions[userID]) {
-    if (sessions[userID].hasOwnProperty(key)) {
+    if (Object.hasOwn(sessions[userID], key)) {
       var submittedHere = false;
       var includePost = undefined;
       var editorOpenElsewhere = false;
@@ -2396,18 +2435,14 @@ var pongAllClients = function (userID, activeKey, post) {
 }
 
 var pongOnPostSubmit = function (userID, activeKey, post) {
-  if (!sessions[userID]) {sessions[userID] = {}}
-  if (!sessions[userID][activeKey]) {sessions[userID][activeKey] = {}}
-  //
-  sessions[userID][activeKey].isEditorOpen = false;
-  //
+  touchEditor(userID, activeKey).isEditorOpen = false;
   pongAllClients(userID, activeKey, post);
 }
 
 // new/edit/delete (current) post
 app.post('/postPost', function(req, res) {
   var errMsg = "your post was not successfully saved<br><br>";
-  if (!req.body || !req.body.key) {return sendError(req, res, errMsg+"malformed request 119");}
+  if (!req.body || !validEditorKey(req.body.key)) {return sendError(req, res, errMsg+"malformed request 119");}
   //
   readCurrentUser(req, res, errMsg, {list:['posts','username','customURLs','drafts']}, function (user) {
     var userID = user._id;
@@ -3098,7 +3133,7 @@ app.post('/setPostsPerPage', function(req, res) {
   var errMsg = "PostsPerPage setting not successfully updated<br><br>";
   if (!req.body || !req.body.number || !Number.isInteger(req.body.number) || req.body.number < 1) {return sendError(req, res, errMsg+"malformed request");}
   readCurrentUser(req, res, errMsg, {list:['settings']}, function (user) {
-    user.settings.postsPerPage = Number(req.body.number);
+    user.settings.postsPerPage = Math.min(req.body.number, maxPostsPerPage);
     writeToUser(req, res, errMsg, user, function () { return res.send({error: false}); });
   });
 });
@@ -3115,28 +3150,42 @@ app.post('/setReminder', function(req, res) {
   });
 });
 
-// new user sign up
-  // rate limiter
-// in-memory, so it empties whenever the dyno cycles. that's fine: the point is
-// to make guessing slow, not to keep records. buckets are pruned on read
-var rateBuckets = {};
-var rateWindow = 900000;  // 15 min
-var rateLimited = function (key, max) {
-  var bucket = rateBuckets[key];
-  if (!bucket || Date.now() > bucket.resetAt) {
-    delete rateBuckets[key];
-    return false;
-  }
-  return bucket.count >= max;
+// Fixed windows expire in insertion order. At capacity, share a bounded
+// set of overflow counters instead of dropping active limits.
+const rateBuckets = new Map();
+const rateWindow = 15 * 60 * 1000;
+function rateKey(key) {
+  if (rateBuckets.size < 20000 || rateBuckets.has(key)) return key;
+  return 'overflow-' + createHash('sha256').update(key).digest().readUInt16BE() % 1024;
 }
-var recordAttempt = function (key) {
-  var now = Date.now();
-  if (!rateBuckets[key] || now > rateBuckets[key].resetAt) {
-    rateBuckets[key] = {count: 1, resetAt: now + rateWindow};
-  } else {
-    rateBuckets[key].count++;
+function rateLimited(key, max) {
+  const bucket = rateBuckets.get(rateKey(key));
+  return bucket && Date.now() < bucket.resetAt && bucket.count >= max;
+}
+function recordAttempt(key) {
+  key = rateKey(key);
+  const now = Date.now();
+  const bucket = rateBuckets.get(key);
+  if (bucket && now < bucket.resetAt) bucket.count++;
+  else {
+    rateBuckets.delete(key);
+    rateBuckets.set(key, {count:1, resetAt:now + rateWindow});
   }
 }
+
+// Also clean up accounts that never make another request.
+setInterval(function () {
+  const now = Date.now();
+  for (const [key, bucket] of rateBuckets) {
+    if (bucket.resetAt > now) break;
+    rateBuckets.delete(key);
+  }
+  for (const id of Object.keys(sessions)) {
+    clearGarbageAndCountEditors(id);
+    if (!Object.keys(sessions[id]).length) delete sessions[id];
+  }
+}, 60000).unref();
+
 var tooMany = "too many attempts, lay off for a bit";
 
 app.post('/register', function(req, res) {
@@ -3221,7 +3270,7 @@ app.post('/login', function(req, res) {
   var nope = "invalid username/password";
   // only FAILED attempts count, so unlocking your inbox repeatedly is not punished
   var ipKey = 'login-ip-'+req.ip;
-  var nameKey = 'login-name-'+String(req.body.username).toLowerCase();
+  const nameKey = 'login-name-'+createHash('sha256').update(String(req.body.username).toLowerCase()).digest('hex');
   if (rateLimited(ipKey, 20) || rateLimited(nameKey, 10)) {return res.send({error:tooMany});}
   var failed = function () {
     recordAttempt(ipKey);
@@ -3662,7 +3711,7 @@ var getOnePageOfAnAuthorsPosts = function(req, res) {
   var errMsg = "author lookup error<br><br>";
   if (req.body.page === undefined) {req.body.page = 0;}
   req.body.page = parseInt(req.body.page);
-  if (!Number.isInteger(req.body.page) || req.body.page < 0) {return sendError(req, res, errMsg+"malformed request 301");}
+  if (!Number.isSafeInteger(req.body.page * maxPostsPerPage) || req.body.page < 0) {return sendError(req, res, errMsg+"malformed request 301");}
   if (!req.body.author) {return sendError(req, res, errMsg+"malformed request 3020");}
   var authorID = req.body.author;
   //
@@ -3919,19 +3968,17 @@ var getAllOfAnAuthorsPostsWithTag = function (req, res) {
   });
 }
 
-var getPostsPerPage = function (req) {
-  var postsPerPage = 7;
-  if (req.body.postsPerPage && pool.isNumeric(req.body.postsPerPage) && Number.isInteger(req.body.postsPerPage) && req.body.postsPerPage > 0) {
-    postsPerPage = req.body.postsPerPage;
-  }
-  return postsPerPage;
+const maxPostsPerPage = 23; // largest choice in the settings menu
+function getPostsPerPage(req) {
+  const size = req.body.postsPerPage;
+  return Number.isInteger(size) && size > 0 ? Math.min(size, maxPostsPerPage) : 7;
 }
 
 var getNthPageOfTaggedPostsByAnyAuthor = function (req, res) {
   var errMsg = "tag by page fetch error<br><br>"
   if (req.body.page === undefined) {req.body.page = 0;}
   req.body.page = parseInt(req.body.page);
-  if (!req.body.tag || !Number.isInteger(req.body.page) || req.body.page < 0) {return sendError(req, res, errMsg+"malformed request 710");}
+  if (!req.body.tag || !Number.isSafeInteger(req.body.page * maxPostsPerPage) || req.body.page < 0) {return sendError(req, res, errMsg+"malformed request 710");}
 
   dbReadOneByID(req, res, errMsg, 'tagsByTag', req.body.tag.toLowerCase(), null, function (tagListing) {
     if (!tagListing || !tagListing.list || !tagListing.list.length) {  // tag does not exist/is empty
@@ -4182,7 +4229,29 @@ const exportFields = [
 app.get('/~getAllMyData', function(req, res) {
   res.set('Cache-Control', 'no-store');
   var errMsg = "error getting all the data<br><br>";
-  readCurrentUser(req, res, errMsg, {list:exportFields}, function (user) {
+  idScreen(req, res, errMsg, async function (_id) {
+    if (req.method === 'HEAD') return res.end();
+    const today = pool.getCurDate();
+    // Reserve and read in one operation, including across tabs and dyno restarts.
+    let user;
+    try {
+      user = await db.collection('users').findOneAndUpdate({
+        _id, $or:[
+          {exportDay:{$exists:false}}, {exportDay:{$lt:today}},
+          {exportDay:today, exportCount:{$lt:2}}
+        ]
+      }, [{$set:{
+        exportDay:today,
+        exportCount:{$cond:[{$eq:['$exportDay',today]}, {$add:['$exportCount',1]}, 1]}
+      }}], getProjection(exportFields));
+    } catch {
+      return sendError(req, res, errMsg);
+    }
+    if (!user) {
+      const reset = Date.parse(today + 'T09:00:00Z') + dayMs;
+      res.set('Retry-After', String(Math.max(1, Math.ceil((reset - Date.now()) / 1000))));
+      return res.status(429).type('text').send("woah there! Buddy? My pal? My guy? The premise of this here website is that it updates *once per day* so forgive me if I'm having a hard time understanding what possible legitimate use you could have for a *third* export of your account data within a single day?");
+    }
     if (user.inbox) {
       // Apply the same delivery boundary as /getInbox without writing back.
       const box = user.inbox;
@@ -4191,7 +4260,6 @@ app.get('/~getAllMyData', function(req, res) {
       box.threads ??= {};
       box.pending ??= {};
       bumpThreadList(box);
-      const today = pool.getCurDate();
       const threads = {};
       for (const id of box.list) {
         const conversation = box.threads[id];
