@@ -1223,9 +1223,55 @@ quote i i {font-style: italic;;}
 
 .katex-html, .katex-html span {font-family: inherit}
 
-r > ascii, r > img, r > a >img {margin-right: 0;}
-l > ascii, l > img, l > a >img {margin-left: 0;}
+r > ascii, r > img, r > a >img, r > .held-image, r > a >.held-image {margin-right: 0;}
+l > ascii, l > img, l > a >img, l > .held-image, l > a >.held-image {margin-left: 0;}
 
 .faded {opacity: .44; cursor: default}
 .hidden {visibility: hidden;}
 .removed {display: none !important;}
+
+#image-preferences {width: fit-content; max-width: 100%; margin: auto;}
+#image-preferences label {display: block; margin: 0 0 .6em;}
+#posts-per-page, #image-preferences input[name=megapixels] {
+  width: 3.6em;
+  height: 2em;
+  padding: 1px 2px;
+  text-align: center;
+}
+img[hidden] {display: none !important;}
+.held-image {
+  display: grid;
+  position: relative;
+  width: 200px;
+  max-width: 100%;
+  height: 200px;
+  margin: auto;
+  border: thin solid currentColor;
+  border-radius: 3px;
+}
+.held-image button {
+  background: transparent;
+  border: 0;
+  margin: 0;
+  font: 14px/20px "Space Mono", monospace;
+}
+.held-image > img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  pointer-events: none;
+}
+.failed-image-links {padding: 8px; overflow-wrap: anywhere; max-height: 50vh; overflow-y: auto;}
+.held-image.broken-image {place-items: center;}
+.held-image .load-image {color: inherit; white-space: pre-line; padding: 0 0 20px;}
+.held-image .image-help {
+  position: absolute;
+  top: calc(50% + 18px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 2px 10px;
+}
+.draft-links {margin: 1em auto; overflow-wrap: anywhere; width: fit-content; max-width: 100%;}
+.draft-links a {display: block; margin-top: .5em;}

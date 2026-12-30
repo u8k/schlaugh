@@ -9,7 +9,7 @@ var gameRef = {
 
 var openSchlaunquerPanel = function (game_id, num) {
   $("panel-buttons-wrapper").classList.add("removed");
-  $('schlaunquer-exposition').innerHTML = prepTextForRender(exposition, "schlaunquer-exposition").string;
+  media.render($('schlaunquer-exposition'), prepTextForRender(exposition, "schlaunquer-exposition").string);
   switchPanel("schlaunquer-panel");
   // load menu page
   if (game_id) {loadGame(game_id, num);}
@@ -777,13 +777,13 @@ var tileClick = function (coord, date, step) {
   } else {
     if (spot.ownerID === "forsaken") {
       $("tile-info-text").innerHTML = 'spot owned by [VOID]';
-      $('tile-info-pic').setAttribute('src', "https://i.imgur.com/2sJserR.png");
+      media.avatar($('tile-info-pic'), "https://i.imgur.com/2sJserR.png");
       $('tile-info-pic').classList.remove('removed');
       
     } else {
       $("tile-info-text").innerHTML = 'spot owned by '+gameRef.players[spot.ownerID].username;
       if (gameRef.players[spot.ownerID].iconURI) {
-        $('tile-info-pic').setAttribute('src', gameRef.players[spot.ownerID].iconURI);
+        media.avatar($('tile-info-pic'), gameRef.players[spot.ownerID].iconURI);
         $('tile-info-pic').classList.remove('removed')
       } else {
         $('tile-info-pic').classList.add('removed')
@@ -1129,7 +1129,7 @@ var showVictory = function () {
   } else {
     $("schlaunquer-victor-text").innerHTML = 'ALL HAIL VICTORIOUS SCHLAUNQUEROR<br>'+(gameRef.players[gameRef.victor].username).toUpperCase();
     if (gameRef.players[gameRef.victor].iconURI) {
-      $('schlaunquer-victor-pic').setAttribute('src', gameRef.players[gameRef.victor].iconURI);
+      media.avatar($('schlaunquer-victor-pic'), gameRef.players[gameRef.victor].iconURI);
       $('schlaunquer-victor-pic').classList.remove('removed');
     } else {
       $('schlaunquer-victor-pic').classList.add('removed');

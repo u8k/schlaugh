@@ -4,6 +4,9 @@
 
 (function(exports){
 
+  // Bump when an already open tab can no longer safely render new content.
+  exports.contentVersion = '1';
+
   exports.runTests = function (tests) {
     var results = [];
     for (var i = 0; i < tests.length; i++) {
@@ -75,123 +78,37 @@
     return !isNaN(parseFloat(n)) && isFinite(n);
   }
 
-  exports.screenInputTextForImagesAndLinks = function (string) {
-    if (typeof string !== "string") {return "";}
+  exports.validImageSize = function (size) {
+    const valid = n => Number.isSafeInteger(n) && n > 0 && n < 1e9;
+    return valid(size?.width) && valid(size?.height);
+  }
 
-    var buttonUp = function (imgList, linkList) {
-      return {string:string ,imgList:imgList, linkList:linkList};
-    }
+  exports.validImagePreferences = function (prefs) {
+    return prefs &&
+      Number.isFinite(prefs.megapixels) && prefs.megapixels >= 0 && prefs.megapixels <= 1000;
+  }
 
-    var recurse = function (pos, imgList, linkList) {
-      var next = string.substr(pos).search(/</);
-      if (next === -1) {return buttonUp(imgList, linkList);}
-      else {
-        pos += next;
-
-        // links
-        if (string.substr(pos+1,2) === 'a ') {
-          if (string.substr(pos+1,8) !== 'a href="') {
-            string = string.substr(0,pos) + '&lt;' + string.substr(pos+1);
-            pos += 3;
-          } else {
-            pos += 8;
-            var qPos = string.substr(pos+1).search(/"/);
-            if (qPos === -1) {
-              string += '">';
-              return buttonUp(imgList, linkList);
-            } else {
-              if (string.substr(pos+1, 1) !== "/") {
-                if (string.substr(pos+1, 4) !== "http") {
-                  string = string.substr(0,pos+1) + 'http://' + string.substr(pos+1);
-                  qPos += 7;
-                }
-                var link = string.substr(pos+1, qPos);
-                linkList.push(link);
-              }
-              pos += qPos;
-            }
-            if (string[pos+2] !== ">") {
-              string = string.substr(0,pos+2) + '>' + string.substr(pos+2);
-            }
-            else {pos += 1;}
-          }
-
-        // images
-        } else if (string.substr(pos+1,3) === 'img') {
-          if (string.substr(pos+1,9) !== 'img src="' && string.substr(pos+1,9) !== `img src='`) {
-
-            string = string.substr(0,pos) + '&lt;' + string.substr(pos+1);
-            pos += 3;
-
-          } else if (string.substr(pos+1,9) === 'img src="' || string.substr(pos+1,9) === `img src='`) {
-            pos += 9;
-            if (string.substr(pos,1) === "'") {
-              var qPos = string.substr(pos+1).search(/'/);
-              var singleQuote = true;
-            } else {
-              var qPos = string.substr(pos+1).search(/"/);
-              var singleQuote = false;
-            }
-            if (qPos === -1) {
-              imgList.push(string.substr(pos+1));
-              if (singleQuote) {
-                string += `'>`;
-              } else {
-                string += '">';
-              }
-              return buttonUp(imgList, linkList);
-            } else {
-              imgList.push(string.substr(pos+1,qPos))
-              pos += qPos+1;
-            }
-            if (string.substr(pos+1,8) === ' title="' || string.substr(pos+1,8) === ` title='`) {
-              pos += 8;
-              if (string.substr(pos,1) === "'") {
-                var qPos = string.substr(pos+1).search(/'/);
-                var singleQuote = true;
-              } else {
-                var qPos = string.substr(pos+1).search(/"/);
-                var singleQuote = false;
-              }
-              if (qPos === -1) {
-                imgList.push(string.substr(pos+1));
-                if (singleQuote) {string += `'>`;}
-                else {string += '">';}
-                return buttonUp(imgList, linkList);
-              } else {
-                pos += qPos+1;
-              }
-            }
-            if (string.substr(pos+1,6) === ' alt="' || string.substr(pos+1,6) === ` alt='`) {
-              pos += 6;
-              if (string.substr(pos,1) === "'") {
-                var qPos = string.substr(pos+1).search(/'/);
-                var singleQuote = true;
-              } else {
-                var qPos = string.substr(pos+1).search(/"/);
-                var singleQuote = false;
-              }
-              if (qPos === -1) {
-                imgList.push(string.substr(pos+1));
-                if (singleQuote) {string += `'>`;}
-                else {string += '">';}
-                return buttonUp(imgList, linkList);
-              } else {
-                pos += qPos+1;
-              }
-            }
-            if (string[pos+1] !== ">") {
-              string = string.substr(0,pos+1) + '>' + string.substr(pos+1);
-            }
-            else {pos += 1;}
-          }
-        }
-
-        return recurse(pos+1, imgList, linkList);
+  // Keep root-relative links portable between local development and production.
+  exports.webURL = function (value) {
+    if (typeof value !== 'string') return null;
+    let raw = value.trim();
+    if (!raw || /[\x00-\x1f\x7f<>"\\]/.test(raw) || raw.startsWith('//')) return null;
+    try {
+      if (raw.startsWith('/')) {
+        const url = new URL(raw, 'https://www.schlaugh.com');
+        return url.pathname.startsWith('//') ? null : raw;
       }
+      if (!/^https?:\/\//i.test(raw)) {
+        if (/^[a-z][a-z0-9+.-]*:/i.test(raw) && !/^[\w.-]+:\d+(?:[/?#]|$)/.test(raw)) return null;
+        if (!raw.split(/[/?#]/)[0].includes('.')) return null;
+        raw = 'https://' + raw;
+      }
+      const url = new URL(raw);
+      if (!url.hostname || url.username || url.password) return null;
+      return raw.replace(/^https?:/i, scheme => scheme.toLowerCase());
+    } catch {
+      return null;
     }
-
-    return recurse(0, [], []);
   }
 
 }(typeof exports === 'undefined' ? this.pool = {} : exports));

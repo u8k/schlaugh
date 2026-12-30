@@ -5,7 +5,6 @@ var session = require('cookie-session');
 var bcrypt = require('bcryptjs');
 var MongoClient = require('mongodb').MongoClient;
 var ObjectId = require('mongodb').ObjectId;
-var axios = require('axios');
 var enforce = require('express-sslify');
 var RSS = require('rss');
 var pool = require('./public/pool.js');
@@ -95,6 +94,23 @@ app.use(function (err, req, res, next) {
   }
   next(err);
 });
+
+// Old tabs relied on the server to screen markup. Keep them out of content
+// responses, including login payloads, save echoes and long-poll deliveries.
+// This is a compatibility check only. Clients can set any header they like.
+function requireContentVersion(req, res, next) {
+  res.set('Cache-Control', 'no-store');
+  if (req.get('X-Schlaugh-Content-Version') === pool.contentVersion) return next();
+  // The previous ajaxCall displays a JSON error on HTTP 200 and skips its
+  // callback. A transport error would silently retry the background poll.
+  return res.json({error:'copy any unsaved writing before refreshing.'});
+}
+app.get('/~payload', requireContentVersion);
+app.post([
+  '/getPosts', '/getInbox', '/~pingPong', '/login', '/register', '/keys',
+  '/postPost', '/editOldPost', '/inbox',
+  '/admin/getPost', '/admin/getPostCache', '/admin/user', '/admin/users'
+], requireContentVersion);
 
 // Set Public Folder
 app.use(express.static(path.join(__dirname, 'public')));
@@ -295,7 +311,7 @@ var checkForUserUpdates = function (req, res, errMsg, userID, callback) {  // pu
                 const path = 'posts.'+resp.date+'.0.';
                 const edit = ref[resp.date][0];
                 expectedPosts[path+'post_id'] = edit.post_id;
-                for (const field of ['body','tags','title','edited']) {
+                for (const field of ['body','imageRevision','imageSizes','tags','title','edited']) {
                   if (Object.hasOwn(edit, field)) user[path+field] = edit[field];
                 }
                 // URLs are already updated immediately when an edit is saved.
@@ -335,122 +351,6 @@ var checkMultiUsersForUpdates = function (req, res, errMsg, idList, callback) {
   });
 }
 
-var imageValidate = function (arr, callback, byteLimit) {
-  if (!arr) {return callback({error:'"""type error""" on the "imageValidate" probably because staff is a dingus'})}
-  if (arr.length !== 0) {       // does the post contain images?
-    var count = arr.length;
-    var byteCount = 104857600;   // 100mb(-ish...)
-    if (byteLimit) {
-      byteCount = byteLimit;
-    }
-    for (var i = 0; i < arr.length; i++) {
-      (function (index) {
-        fetchHeaders(arr[index], function (error, resp) {
-          if (count > 0) {
-            count -=1;
-            //
-            if (arr[index].startsWith("https://i.imgur.com/")) {
-              // TEMPORARY NONSENSE TO GET AROUND IMGUR SUDDENLY DENYING ME
-              
-            } else if (error || resp.status !== 200) {
-            // if (error || resp.status !== 200) {
-              count = 0;              
-              return callback({error:'the url for image '+(index+1)+' seems to be invalid'});
-            } else if (!resp.headers['content-type'] || (resp.headers['content-type'].substr(0,5) !== "image" && resp.headers.server !== "AmazonS3")) {
-              count = 0;
-              return callback({error:'the url for image '+(index+1)+' is not a url for an image'});
-            } else {
-              byteCount -= resp.headers['content-length'];
-            }
-            if (count === 0) {
-              if (byteCount < 0) {
-                return callback({error:"your image(s) exceed the byte limit by "+(-byteCount)+" bytes"});
-              } else {return callback({error:false});}
-            }
-          }
-        });
-      })(i);
-    }     // no images to check
-  } else {return callback({error:false});}
-}
-
-var fetchHeaders = function (url, callback) {
-  // without a timeout, a host that accepts the connection and never answers
-  // leaves this callback pending forever and the client's response never sends
-  axios.head(url, {timeout: 5000})
-    .then(response => {      
-      // Calling the callback function with the status code and headers
-      callback(null, response);
-    })
-    .catch(error => {
-      // If there's an error, calling the callback function with the error
-      callback(error);
-    });
-}
-
-var linkValidate = function (arr, callback) {
-  if (!arr || arr.length === 0) {return callback(false);}
-
-  var timer = setTimeout(function () {
-    // this is because of the heroku 30sec response time limit
-    timer = null;
-    return callback("schlaugh's link checker is having trouble checking multiple links in your post. So much so that it got tired and gave up. They might be fine, but schlaugh's link checker is stalling when trying to follow them, so please try clicking on all your links yourself to make sure they work");
-  }, 28000);
-
-  var manageLinkValidate = function (i, problems) {
-    // init
-    if (!i) {
-      i = 0;
-      problems = [];
-      //
-    }
-
-    var url = arr[i];
-    // give it 4 seconds to try checking the link
-    var linkTimer = setTimeout(function () {
-      // after 4 seconds:
-      problems.push(url);
-      linkTimer = null;
-      wrapUpLinkValidate(i, problems);
-    }, 4000);
-
-    fetchHeaders(url, function (error, resp) {
-      if (linkTimer !== null) { // otherwise, the timer already went off and this link has already been marked as bad, so do nothing
-        clearTimeout(linkTimer);
-        if (error || !resp || !resp.status) {
-          problems.push(url);
-        }
-        //
-        wrapUpLinkValidate(i, problems);
-      }
-    });
-  }
-
-  var wrapUpLinkValidate = function (i, problems) {
-    i++;
-    if (i === arr.length) { // done
-      if (timer === null) {
-        return;
-      }
-      clearTimeout(timer);
-      if (problems.length === 0) {return callback(false);}
-      if (problems.length === 1) {
-        return callback(`your url: <code>`+problems[0]+`</code> does not seem to be valid. It might be fine, but schlaugh's link checker is flagging it, so please try clicking on it yourself to make sure it works<br><br>were you perhaps intending to link to schlaugh itself using the shorter form of link? please note that URL must start with a "/" character`);
-      } else {
-        var badUrls = "<br>";
-        for (var j = 0; j < problems.length; j++) {
-          badUrls += problems[j]+"<br>"
-        }
-        return callback(`your urls: <code>`+badUrls+`</code> do not seem to be valid. They might be fine, but schlaugh's link checker is flagging them, so please try clicking on them yourself to make sure they work<br><br>were you perhaps intending to link to schlaugh itself using the shorter form of link? please note that URL must start with a "/" character`);
-      }
-    } else {
-      return manageLinkValidate(i, problems);
-    }
-  }
-
-  manageLinkValidate();
-}
-
 var getUserPic = function (user) {
   var userPic;
   if (user) {
@@ -488,7 +388,7 @@ var checkLastTwoForPending = function (thread, remove, text, tmrw, inbound) {
   // ore either of the last two messages in a thread an extant pending message to overwrite?
   var overwrite = function (i) {
     if (remove) {thread.splice(i, 1);}
-    else {thread[i].body = text;}
+    else {thread[i].body = text; thread[i].mediaVersion = 1;}
     return thread;
   }
   var x = checkLastTwoMessages(thread, tmrw, inbound);
@@ -574,9 +474,9 @@ var getPayload = function (req, res, callback) {
       //pending post
       var tmrw = pool.getCurDate(-1);
       if (user.posts[tmrw]) {
-        payload.pending = user.posts[tmrw][0];
+        payload.pending = {...user.posts[tmrw][0], ...readContent(user.posts[tmrw][0])};
       } else if (user.drafts && user.drafts[0]) {
-        payload.pending = user.drafts[0];
+        payload.pending = {...user.drafts[0], ...readContent(user.drafts[0])};
         payload.pending.draft = true;
       }
       //
@@ -585,14 +485,17 @@ var getPayload = function (req, res, callback) {
       }
       //
       if (user.pendingUpdates && user.pendingUpdates.updates) {
-        payload.pendingUpdates = user.pendingUpdates.updates;
+        payload.pendingUpdates = {...user.pendingUpdates.updates};
+        for (const [date, edit] of Object.entries(payload.pendingUpdates)) {
+          if (date === 'bio') payload.pendingUpdates.bio = readContent(edit);
+          else if (Array.isArray(edit) && edit[0]) payload.pendingUpdates[date] = [{...edit[0], ...readContent(edit[0])}];
+        }
       } else {
         payload.pendingUpdates = {};
       }
       // bio/userPic need to be filled in AFTER we check for updates
       payload.userPic = getUserPic(user);
-      payload.bio = user.bio;
-      if (typeof payload.bio !== 'string') {payload.bio = "";}
+      payload.bio = readContent(user.bio);
 
       //inbox
       if (user.inbox) {
@@ -751,7 +654,7 @@ var lowercaseTagRef = function (ref) {
   return newRef;
 }
 
-var updateUserPost = function (req, res, errMsg, text, newTags, title, url, userID, user, tmrw, callback) {
+var updateUserPost = function (req, res, errMsg, content, newTags, title, url, userID, user, tmrw, callback) {
 
   // lowercase copy of the newTags
   var newTagsLowerCased = lowercaseTagRef(newTags);
@@ -778,7 +681,7 @@ var updateUserPost = function (req, res, errMsg, text, newTags, title, url, user
         }
       }
       createTagRefs(req, res, errMsg, newTagArr, tmrw, userID, function () {
-        user.posts[tmrw][0].body = text;
+        Object.assign(user.posts[tmrw][0], content);
         user.posts[tmrw][0].tags = newTags;
         user.posts[tmrw][0].title = title;
         user.posts[tmrw][0].url = url;
@@ -788,7 +691,7 @@ var updateUserPost = function (req, res, errMsg, text, newTags, title, url, user
   } else {                                  //create new
     createPost(req, res, errMsg, userID, function (resp) {
       user.posts[tmrw] = [{
-        body: text,
+        ...content,
         tags: newTags,
         title: title,
         url: url,
@@ -1012,6 +915,7 @@ var parseInboundTags = function (tagString) {
     if (arr.length > 41) {return "this is not actually an 'error', this is just me preventing you from using this many tags. Do you <i>really</i> need this many tags?? Tell staff about this if you have legitimate reason for the limit to be higher. I might have drawn the line too low, i dunno, i had to draw it somewhere.<br><br>beep boop"}
     for (var i = 0; i < arr.length; i++) {
       if (arr[i].length > 280) {return "this is not actually an 'error', it's just one of your tags is very long and I'm preventing you from submitting it. Do you <i>really</i> need that many characters in one tag?? I mean, maybe. Tell staff if you think there is good reason to nudge the limit higher. I just had to draw the line somewhere, lest someone submit the entire text of <i>Worth the Candle</i> as tags in an attempt to break the site.<br><br>enjoy your breakfast"}
+      if (arr[i] === 'hasOwnProperty' || arr[i] === '__proto__') return "malformed request 119";
       tags[arr[i]] = true;
     }
   }
@@ -1151,7 +1055,7 @@ var postsFromAuthorListAndDate = function (req, res, errMsg, authorList, date, p
             } else {
               var authorPic = getUserPic(users[i]);
               var post = {
-                body: users[i].posts[date][0].body,
+                ...readContent(users[i].posts[date][0]),
                 tags: users[i].posts[date][0].tags,
                 post_id: post_id,
                 author: users[i].username,
@@ -1236,7 +1140,7 @@ var postsFromListOfAuthorsAndDates = function (req, res, errMsg, postList, postR
               };
             } else {                    // the normal case, send the data
               posts[postBook[user._id][j].pos] = {
-                body: user.posts[date][0].body,
+                ...readContent(user.posts[date][0]),
                 tags: user.posts[date][0].tags,
                 title: user.posts[date][0].title,
                 url: user.posts[date][0].url,
@@ -1324,9 +1228,9 @@ var snakeBank = [
   "https://i.imgur.com/2DEHbtK.png",
   "https://i.imgur.com/3djrDDm.png",
   "https://i.imgur.com/gocod1S.png",
-  "https://i.imgur.com/7EwkTXq.jpg",
-  "https://i.imgur.com/if3IEqG.jpg",
-  "https://i.imgur.com/NQOT1Fc.jpg",
+  "https://i.imgur.com/5qKIE3P.jpeg",
+  "https://i.imgur.com/XSKbAfT.jpeg",
+  "https://i.imgur.com/zsTO3mS.jpeg",
 ];
 
 
@@ -2439,19 +2343,50 @@ var pongOnPostSubmit = function (userID, activeKey, post) {
   pongAllClients(userID, activeKey, post);
 }
 
+// Measurements are numeric hints, never part of the editor HTML contract.
+// Mark every write, even when an old or custom client omits all measurements.
+// Only records that predate this format get the legacy image policy.
+const maxImageSizes = 4096;
+function imageSize(value) {
+  return pool.validImageSize(value)
+    ? {width:value.width, height:value.height} : null;
+}
+
+function newContent(body, sizes) {
+  return {body, imageRevision:randomBytes(16).toString('hex'),
+    imageSizes:Array.isArray(sizes) ? sizes.slice(0,maxImageSizes).map(imageSize) : []};
+}
+
+function readContent(post) {
+  if (typeof post === 'string') post = {body:post}; // legacy bio
+  if (post?.imageRevision) return {body:post.body, imageRevision:post.imageRevision, imageSizes:post.imageSizes};
+  const body = typeof post?.body === 'string' ? post.body : '';
+  return {body, legacyImages:true, imageRevision:createHash('sha256').update(body).digest('hex')};
+}
+
+function validPostFields(data) {
+  return typeof data.tags === 'string' && typeof data.title === 'string' &&
+    (data.url === undefined || typeof data.url === 'string');
+}
+
 // new/edit/delete (current) post
 app.post('/postPost', function(req, res) {
   var errMsg = "your post was not successfully saved<br><br>";
-  if (!req.body || !validEditorKey(req.body.key)) {return sendError(req, res, errMsg+"malformed request 119");}
+  if (!req.body || !validEditorKey(req.body.key) ||
+      (req.body.remove !== undefined && typeof req.body.remove !== 'boolean') ||
+      (req.body.asDraft !== undefined && typeof req.body.asDraft !== 'boolean')) {
+    return sendError(req, res, errMsg+"malformed request 119");
+  }
   //
   readCurrentUser(req, res, errMsg, {list:['posts','username','customURLs','drafts']}, function (user) {
     var userID = user._id;
 
     var tmrw = pool.getCurDate(-1);
-    var parsedPost = pool.screenInputTextForImagesAndLinks(req.body.body);
+    if (!req.body.remove && typeof req.body.body !== 'string') return sendError(req, res, errMsg+'malformed request 119');
+    const content = newContent(req.body.body, req.body.imageSizes);
 
     //remove pending post, do not replace
-    if (req.body.remove || (parsedPost.string === "" && !req.body.tags && !req.body.title)) {
+    if (req.body.remove || (content.body === "" && !req.body.tags && !req.body.title)) {
 
       if (user.drafts && user.drafts[0]) {
         writeToUser(req, res, errMsg, {_id:userID, drafts:[]}, function () {
@@ -2466,57 +2401,51 @@ app.post('/postPost', function(req, res) {
         });
       }
     } else {
-      linkValidate(parsedPost.linkList, function (linkProblems) {
-        //
-        var tags = parseInboundTags(req.body.tags);
-        if (typeof tags === 'string') {return sendError(req, res, errMsg+tags);}
-        var title = validatePostTitle(req.body.title);
-        if (title.error) {return sendError(req, res, errMsg+title.error);}
-        //
-        if (!req.body.asDraft) {
-          var urlVal = validatePostURL(user, tmrw, req.body.url);
-          if (urlVal.error) {return sendError(req, res, errMsg+urlVal.error);}
-          if (urlVal.deny) {return res.send(urlVal);}
-          var url = urlVal.url;
-          user = urlVal.user;
-        }
-        //
-        imageValidate(parsedPost.imgList, function (resp) {
-          if (resp.error) {return sendError(req, res, errMsg+resp.error);}
-
-          if (req.body.asDraft) {
-            const drafts = [{body:parsedPost.string, tags, title, url}];
-            const saved = function () {
-              pongOnPostSubmit(userID, req.body.key, {...drafts[0], draft:true});
-              return res.send({error:false, ...drafts[0], linkProblems});
-            };
-            if (user.posts[tmrw]) return deletePost(req, res, errMsg, user, tmrw, saved, drafts);
-            writeToUser(req, res, errMsg, {_id:userID, drafts}, saved);
+      if (!validPostFields(req.body)) return sendError(req, res, errMsg+'malformed request 119');
+      var tags = parseInboundTags(req.body.tags);
+      if (typeof tags === 'string') {return sendError(req, res, errMsg+tags);}
+      var title = validatePostTitle(req.body.title);
+      if (title.error) {return sendError(req, res, errMsg+title.error);}
+      //
+      if (!req.body.asDraft) {
+        var urlVal = validatePostURL(user, tmrw, req.body.url);
+        if (urlVal.error) {return sendError(req, res, errMsg+urlVal.error);}
+        if (urlVal.deny) {return res.send(urlVal);}
+        var url = urlVal.url;
+        user = urlVal.user;
+      }
+      //
+      if (req.body.asDraft) {
+        const drafts = [{...content, tags, title, url}];
+        const saved = function () {
+          pongOnPostSubmit(userID, req.body.key, {...drafts[0], draft:true});
+          return res.send({error:false, ...drafts[0]});
+        };
+        if (user.posts[tmrw]) return deletePost(req, res, errMsg, user, tmrw, saved, drafts);
+        writeToUser(req, res, errMsg, {_id:userID, drafts}, saved);
+      } else {
+        const existing = user.posts[tmrw] && user.posts[tmrw][0];
+        const oldURL = existing && existing.url;
+        updateUserPost(req, res, errMsg, content, tags, title, url, userID, user, tmrw, function () {
+          const path = 'posts.'+tmrw;
+          const expected = {};
+          const update = {$set:{drafts:[]}};
+          if (existing) {
+            expected[path+'.0.post_id'] = existing.post_id;
+            for (const key of ['body','imageRevision','imageSizes','tags','title','url']) update.$set[path+'.0.'+key] = existing[key];
           } else {
-            const existing = user.posts[tmrw] && user.posts[tmrw][0];
-            const oldURL = existing && existing.url;
-            updateUserPost(req, res, errMsg, parsedPost.string, tags, title, url, userID, user, tmrw, function () {
-              const path = 'posts.'+tmrw;
-              const expected = {};
-              const update = {$set:{drafts:[]}};
-              if (existing) {
-                expected[path+'.0.post_id'] = existing.post_id;
-                for (const key of ['body','tags','title','url']) update.$set[path+'.0.'+key] = existing[key];
-              } else {
-                expected[path] = {$exists:false};
-                update.$set[path] = user.posts[tmrw];
-                update.$push = {postListPending:{date:tmrw, num:0}};
-              }
-              if (oldURL && oldURL !== url && /^[a-zA-Z0-9_-]+$/.test(oldURL)) update.$unset = {['customURLs.'+oldURL]:''};
-              if (url && url !== oldURL) update.$set['customURLs.'+url] = {date:tmrw};
-              dbUpdateByID(req, res, errMsg, 'users', userID, update, function () {
-                pongOnPostSubmit(userID, req.body.key, {body:parsedPost.string, tags:tags, title:title, url:url});
-                return res.send({error:false, body:parsedPost.string, tags:tags, title:title, url:url, linkProblems:linkProblems});
-              }, expected);
-            });
+            expected[path] = {$exists:false};
+            update.$set[path] = user.posts[tmrw];
+            update.$push = {postListPending:{date:tmrw, num:0}};
           }
+          if (oldURL && oldURL !== url && /^[a-zA-Z0-9_-]+$/.test(oldURL)) update.$unset = {['customURLs.'+oldURL]:''};
+          if (url && url !== oldURL) update.$set['customURLs.'+url] = {date:tmrw};
+          dbUpdateByID(req, res, errMsg, 'users', userID, update, function () {
+            pongOnPostSubmit(userID, req.body.key, {...content, tags:tags, title:title, url:url});
+            return res.send({error:false, ...content, tags:tags, title:title, url:url});
+          }, expected);
         });
-      });
+      }
     }
   });
 });
@@ -2524,7 +2453,7 @@ app.post('/postPost', function(req, res) {
 // new/edit/delete a pending edit to an old post, also handles bios
 app.post('/editOldPost', function (req, res) {
   var errMsg = "the post was not successfully edited<br><br>";
-  if (!req.body.post_id || !req.body.date) {return sendError(req, res, errMsg+"malformed request 154");}
+  if (typeof req.body?.post_id !== 'string' || typeof req.body.date !== 'string') {return sendError(req, res, errMsg+"malformed request 154");}
   if (req.body.post_id !== "bio" && req.body.date > pool.getCurDate()) {return sendError(req, res, errMsg+"you would seek to edit your future? fool!");}
   idScreen(req, res, errMsg, function (userID) {
     // pending updates MUST be fresh when we add to it, else all goes to shit
@@ -2537,10 +2466,11 @@ app.post('/editOldPost', function (req, res) {
           const changes = {_id:user._id};
           const expected = isBio ? {} : {['posts.'+date+'.0.post_id']:req.body.post_id};
 
-          var parsedPost = pool.screenInputTextForImagesAndLinks(req.body.text);
+          if (typeof req.body.text !== 'string') return sendError(req, res, errMsg+'malformed request 154');
+          const content = newContent(req.body.text, req.body.imageSizes);
 
           // are we deleting a pending edit?
-          if (parsedPost.error || parsedPost.string === "") {
+          if (content.body === "") {
             if (user.pendingUpdates && user.pendingUpdates.updates && user.pendingUpdates.updates[date]) {
               delete user.pendingUpdates.updates[date];
               writeToUser(req, res, errMsg, {_id:user._id, pendingUpdates:user.pendingUpdates}, function () {
@@ -2562,6 +2492,7 @@ app.post('/editOldPost', function (req, res) {
               var url = "";
             } else {
               // no, it's a post
+              if (!validPostFields(req.body)) return sendError(req, res, errMsg+'malformed request 154');
               var tags = parseInboundTags(req.body.tags);
               if (typeof tags === 'string') {return sendError(req, res, errMsg+tags);}
               var title = validatePostTitle(req.body.title);
@@ -2583,29 +2514,23 @@ app.post('/editOldPost', function (req, res) {
               }
             }
             //
-            linkValidate(parsedPost.linkList, function (linkProblems) {
-              //
-              imageValidate(parsedPost.imgList, function (resp) {
-                if (resp.error) {return sendError(req, res, errMsg+resp.error);}
-                if (req.body.post_id === "bio") {
-                  var newPost = parsedPost.string;
-                } else {
-                  var newPost = [{
-                    body: parsedPost.string,
-                    tags: tags,
-                    title: title,
-                    url: url,
-                    post_id: req.body.post_id,
-                    edited: true,
-                  }];
-                }
-                user.pendingUpdates.updates[date] = newPost;
-                changes.pendingUpdates = user.pendingUpdates;
-                writeToUser(req, res, errMsg, changes, function () {
-                  return res.send({error:false, body:parsedPost.string, tags:tags, title:title, url:url, linkProblems:linkProblems});
-                }, expected);
-              });
-            });
+            if (req.body.post_id === "bio") {
+              var newPost = content;
+            } else {
+              var newPost = [{
+                ...content,
+                tags: tags,
+                title: title,
+                url: url,
+                post_id: req.body.post_id,
+                edited: true,
+              }];
+            }
+            user.pendingUpdates.updates[date] = newPost;
+            changes.pendingUpdates = user.pendingUpdates;
+            writeToUser(req, res, errMsg, changes, function () {
+              return res.send({error:false, date, ...content, tags:tags, title:title, url:url});
+            }, expected);
           }
         } else {
           return sendError(req, res, errMsg+"postID and date miscoresponce");
@@ -2761,7 +2686,11 @@ app.post('/follow', function(req, res) {
 app.post('/inbox', function(req, res) {
   var errMsg = "your message has not been successfully sent/saved<br><br>";
   // the incoming text is encrypted, so we can not cleanse it
-  if (!req.body.recipient || typeof req.body.encSenderText === 'undefined' || typeof req.body.encRecText === 'undefined') {return sendError(req, res, errMsg+"malformed request");}
+  if (typeof req.body?.recipient !== 'string' || !ObjectId.isValid(req.body.recipient) ||
+      typeof req.body.encSenderText !== 'string' || typeof req.body.encRecText !== 'string' ||
+      (req.body.remove !== undefined && typeof req.body.remove !== 'boolean')) {
+    return sendError(req, res, errMsg+"malformed request");
+  }
   if (String(req.body.recipient) === String(req.session.user._id)) {return sendError(req, res, errMsg+"you want to message yourself??? freak.");}
 
   // make both sender and recipient DB calls first
@@ -2830,7 +2759,7 @@ app.post('/inbox', function(req, res) {
         sender.inbox.threads[recipient._id].thread.push({
           inbound: false,
           date: tmrw,
-          body: req.body.encSenderText,
+          mediaVersion: 1, body: req.body.encSenderText,
         });
       }
 
@@ -2874,7 +2803,7 @@ app.post('/inbox', function(req, res) {
           recipient.inbox.threads[sender._id].thread.push({
             inbound: true,
             date: tmrw,
-            body: req.body.encRecText,
+            mediaVersion: 1, body: req.body.encRecText,
           });
           // add to the 'pending' collection
           recipient.inbox.pending[sender._id] = true;
@@ -2958,33 +2887,89 @@ app.post('/block', function(req, res) {
   });
 });
 
-// validate images, for messages
-app.post('/image', function(req, res) {
-  // cant do this on the FE cause CORS
-  var errMsg = "image validation error<br><br>";
-  idScreen(req, res, errMsg, function () {
-    if (req.body && typeof req.body === "object" && req.body.length) {
-      if (req.body.length > 50) {return sendError(req, res, errMsg+"that is an awful lot of images for one message");}
-      imageValidate(req.body, function (resp) {
-        if (resp.error) {return sendError(req, res, resp.error);}
-        res.send({error:false});
-      });
-    } else {return sendError(req, res, errMsg+"malformed request 1504");}
+app.post('/image-settings', function(req, res) {
+  const err = 'settings not successfully updated';
+  if (!pool.validImagePreferences(req.body)) return sendError(req, res, err);
+  const {megapixels} = req.body;
+  idScreen(req, res, err, userID => {
+    dbUpdateByID(req, res, err, 'users', userID,
+      {$set:{'settings.imagePreferences':{megapixels}}},
+      () => res.send({error:false}));
   });
 });
 
-// validate links
-app.post('/link', function(req, res) {
-  // cant do this on the FE cause CORS
-  var errMsg = "URL validation error<br><br>";
-  idScreen(req, res, errMsg, function () {
-    if (req.body && typeof req.body.url === "string") {
-      linkValidate([req.body.url], function (linkProblems) {
-        res.send({linkProblems:linkProblems});
-      });
-    } else {return sendError(req, res, errMsg+"malformed request 503");}
-  });
+// Compare the server-issued revision and the previous size, never markup.
+async function measurePreview(userID, {preview,date,index,imageRevision}, size) {
+  let path;
+  if (preview === 'draft') path = 'drafts.0';
+  else if (preview === 'scheduled') path = 'posts.'+pool.getCurDate(-1)+'.0';
+  else if (preview === 'bio') path = 'pendingUpdates.updates.bio';
+  else if (preview === 'edit' && pool.isStringValidDate(date) && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    path = 'pendingUpdates.updates.'+date+'.0';
+  } else return;
+  const field = path+'.imageSizes.'+index;
+  await db.collection('users').updateOne({
+    _id:new ObjectId(userID), [path+'.imageRevision']:imageRevision, [field]:{$type:'null'}
+  }, {$set:{[field]:size}});
+}
+
+app.post('/image-discrepancy', async function(req, res, next) {
+  if (!req.session?.user) return res.sendStatus(401);
+  const {post_id, index, imageRevision} = req.body || {};
+  const size = imageSize(req.body);
+  if (!size || !Number.isSafeInteger(index) || index < 0 || index >= maxImageSizes ||
+      typeof imageRevision !== 'string' || !/^(?:[a-f0-9]{32}|[a-f0-9]{64})$/.test(imageRevision)) return res.sendStatus(400);
+  try {
+    if (req.body.preview) {
+      await measurePreview(req.session.user._id,req.body,size);
+      return res.sendStatus(204);
+    }
+    if (typeof post_id !== 'string' || post_id.length > 32) return res.sendStatus(400);
+    const ref = await db.collection('posts').findOne({_id:post_id});
+    if (!ref?.authorID || ref.date > pool.getCurDate()) return res.sendStatus(204);
+    const path = 'posts.'+ref.date;
+    const author = await db.collection('users').findOne({_id:ref.authorID}, {projection:{[path]:1}});
+    const post = author?.posts?.[ref.date]?.[0];
+    if (!post || post.private || post.post_id !== post_id) return res.sendStatus(204);
+    const current = readContent(post);
+    if (current.imageRevision !== imageRevision ||
+        (!current.legacyImages && index >= current.imageSizes.length)) return res.sendStatus(204);
+    const previous = ref.imageReports?.[index];
+    const known = previous?.imageRevision === imageRevision ? previous : current.imageSizes?.[index];
+    const seen = imageSize(req.body.previous);
+    if (seen?.width === known?.width && seen?.height === known?.height) {
+      const field = 'imageReports.'+index;
+      await db.collection('posts').updateOne(
+        {_id:post_id, [field]:previous || {$exists:false}},
+        {$set:{[field]:{imageRevision,...size}}});
+    }
+    res.sendStatus(204);
+  } catch (error) { next(error); }
 });
+
+async function sendPosts(res, data) {
+  const ids = data.posts?.filter(post => !post.private && (post.legacyImages || post.imageSizes?.length))
+    .map(post => post.post_id);
+  if (ids?.length) {
+    try {
+      const refs = await db.collection('posts').find({_id:{$in:ids}, imageReports:{$exists:true}},
+        {projection:{imageReports:1}}).toArray();
+      const reports = new Map(refs.map(ref => [ref._id,ref.imageReports]));
+      data.posts = data.posts.map(post => {
+        const observations = reports.get(post.post_id);
+        if (!observations || !post.body || post.private) return post;
+        const imageSizes = [...(post.imageSizes || [])];
+        for (const [index, observed] of Object.entries(observations)) {
+          if (observed.imageRevision === post.imageRevision) imageSizes[index] = imageSize(observed);
+        }
+        return {...post,imageSizes};
+      });
+    } catch (error) {
+      console.error('Image metadata unavailable',error.message);
+    }
+  }
+  return res.send(data);
+}
 
 // toggle collapsed status of posts
 app.post('/collapse', function(req, res) {
@@ -3044,14 +3029,10 @@ app.post('/changePic', function(req, res) {
             delete user.pendingUpdates.updates.iconURI;
             writeToUser(req, res, errMsg, user, function () { return res.send({error: false}); });
           } else {
-            //
-            imageValidate([req.body.url], function (resp) {
-              if (resp.error) {return sendError(req, res, errMsg+resp.error);}
-              //
-              user.pendingUpdates.updates.iconURI = req.body.url;
-              //
-              writeToUser(req, res, errMsg, user, function () { return res.send({error: false}); });
-            }, 10485760);
+            const url = pool.webURL(req.body.url);
+            if (!url) return sendError(req, res, errMsg+'the url for image 1 seems to be invalid');
+            user.pendingUpdates.updates.iconURI = url;
+            writeToUser(req, res, errMsg, user, function () { return res.send({error: false}); });
           }
         }
       });
@@ -3059,26 +3040,20 @@ app.post('/changePic', function(req, res) {
   });
 });
 
-// save custom display colors
+// Other requests (including image preferences) can finish between a
+// settings read and write. Update only the individual fields this form owns.
 app.post('/saveAppearance', function(req, res) {
-  var errMsg = "appearance settings not successfully updated<br><br>";
-  readCurrentUser(req, res, errMsg, {list:['settings']}, function (user) {
-    if (!user.settings) {user.settings = {};}
-    if (!user.settings.colors) {user.settings.colors = {};}
-    if (req.body.colors && typeof req.body.colors === "object") {
-      for (var prop in req.body.colors) {
-        if (req.body.colors.hasOwnProperty(prop)) {
-          user.settings.colors[prop] = req.body.colors[prop];
-        }
-      }
+  const err = "appearance settings not successfully updated<br><br>";
+  idScreen(req, res, err, userID => {
+    const changes = {_id:userID};
+    for (const key of ['postBackground','text','linkText','background']) {
+      const color = req.body.colors?.[key];
+      if (typeof color === 'string') changes['settings.colors.'+key] = color;
     }
-    var props = ['preset', 'font-family', 'font-size', 'line-height', 'letter-spacing', 'max-width'];
-    for (var i = 0; i < props.length; i++) {
-      if (req.body[props[i]] && typeof req.body[props[i]] === "string") {
-        user.settings[props[i]] = req.body[props[i]];
-      }
+    for (const key of ['preset','font-family','font-size','line-height','letter-spacing','max-width']) {
+      if (req.body[key] && typeof req.body[key] === 'string') changes['settings.'+key] = req.body[key];
     }
-    writeToUser(req, res, errMsg, user, function () { return res.send({error: false}); });
+    writeToUser(req, res, err, changes, () => res.send({error:false}));
   });
 });
 
@@ -3105,13 +3080,9 @@ app.post('/toggleSetting', function(req, res) {
   if (!req.body.setting) {return sendError(req, res, errMsg+"malformed request");}
   if (toggleableSettings[req.body.setting] !== true) {return sendError(req, res, errMsg+"not a toggleable setting");}
   readCurrentUser(req, res, errMsg, {list:['settings']}, function (user) {
-    var setting = req.body.setting;
-    if (user.settings[setting]) {
-      user.settings[setting] = false;
-    } else {
-      user.settings[setting] = true;
-    }
-    writeToUser(req, res, errMsg, user, function () { return res.send({error: false}); });
+    const setting = req.body.setting;
+    writeToUser(req, res, errMsg, {_id:user._id, ['settings.'+setting]:!user.settings[setting]},
+      () => res.send({error:false}));
   });
 });
 
@@ -3132,9 +3103,10 @@ app.post('/toggleAllowIndexing', function(req, res) {
 app.post('/setPostsPerPage', function(req, res) {
   var errMsg = "PostsPerPage setting not successfully updated<br><br>";
   if (!req.body || !req.body.number || !Number.isInteger(req.body.number) || req.body.number < 1) {return sendError(req, res, errMsg+"malformed request");}
-  readCurrentUser(req, res, errMsg, {list:['settings']}, function (user) {
-    user.settings.postsPerPage = Math.min(req.body.number, maxPostsPerPage);
-    writeToUser(req, res, errMsg, user, function () { return res.send({error: false}); });
+  idScreen(req, res, errMsg, userID => {
+    const limit = Math.min(req.body.number, maxPostsPerPage);
+    writeToUser(req, res, errMsg, {_id:userID, 'settings.postsPerPage':limit},
+      () => res.send({error:false}));
   });
 });
 
@@ -3143,10 +3115,10 @@ app.post('/setReminder', function(req, res) {
   var errMsg = "reminder not successfully set<br><br>";
   if (!req.body || !req.body.setting || req.body.days === undefined || !Number.isInteger(req.body.days) || req.body.days < 0) {return sendError(req, res, errMsg+"malformed request 993");}
   if (reminderSettings[req.body.setting] !== true) {return sendError(req, res, errMsg+"not a reminder setting");}
-  readCurrentUser(req, res, errMsg, {list:['settings']}, function (user) {
-    var date = pool.getCurDate(-(req.body.days));
-    user.settings[req.body.setting] = date;
-    writeToUser(req, res, errMsg, user, function () { return res.send({error: false}); });
+  idScreen(req, res, errMsg, userID => {
+    const date = pool.getCurDate(-req.body.days);
+    writeToUser(req, res, errMsg, {_id:userID, ['settings.'+req.body.setting]:date},
+      () => res.send({error:false}));
   });
 });
 
@@ -3349,7 +3321,7 @@ app.post('/keys', function(req, res) {
       delete user.keyPublic;
       delete user.keyPrivate;
     }
-    if (req.body.newUserMessage) {    // new user, send welcome message
+    if (typeof req.body.newUserMessage === "string" && req.body.newUserMessage) {    // new user, send welcome message
       getUserIdFromName(req, res, errMsg, "staff", function (staffID) {
         if (!staffID) { sendError(req, res, errMsg+"staff account not found") }
 
@@ -3360,7 +3332,7 @@ app.post('/keys', function(req, res) {
           user.inbox.threads[staffID].thread.push({
             inbound: true,
             date: pool.getCurDate(),
-            body: req.body.newUserMessage,
+            mediaVersion: 1, body: req.body.newUserMessage,
           });
           user.inbox.list.push(staffID);
           //
@@ -3414,8 +3386,8 @@ app.post('/changeUsername', function (req, res) {
           //
           var oldName = user.username.toLowerCase();
           user.username = req.body.newName;
-          if (!user.settings) {user.settings = {}};
-          user.settings.dateOfPreviousNameChange = pool.getCurDate();
+          delete user.settings;
+          user['settings.dateOfPreviousNameChange'] = pool.getCurDate();
           if (req.body.newName.toLowerCase() !== oldName) { // this check is in case they were only changing capitalization
             createUserUrl(req, res, errMsg, req.body.newName.toLowerCase(), user._id, function () {
               dbDeleteByID(req, res, errMsg, 'userUrls', oldName, function () {
@@ -3701,7 +3673,7 @@ var getPostsOfFollowingWithTrackedTagsForADate = function(req, res) {   // get F
       }
       var authorList = resp.authorList.concat(user.following);
       postsFromAuthorListAndDate(req, res, errMsg, authorList, req.body.date, req.body.postRef, function (resp) {
-        return res.send({error:false, posts:resp.posts, tagList:user.savedTags});
+        return sendPosts(res, {error:false, posts:resp.posts, tagList:user.savedTags});
       });
     });
   });
@@ -3753,7 +3725,7 @@ var getOnePageOfAnAuthorsPosts = function(req, res) {
             // strip out posts we already have on FE in the postRef
             if (!req.body.postRef[author.posts[pL[i].date][pL[i].num].post_id]) {
               posts.push({
-                body: author.posts[pL[i].date][pL[i].num].body,
+                ...readContent(author.posts[pL[i].date][pL[i].num]),
                 tags: author.posts[pL[i].date][pL[i].num].tags,
                 title: author.posts[pL[i].date][pL[i].num].title,
                 url: author.posts[pL[i].date][pL[i].num].url,
@@ -3779,7 +3751,7 @@ var getOnePageOfAnAuthorsPosts = function(req, res) {
         if (req.body.needAuthorInfo) {
           data.authorInfo = getAuthorInfo(author, req);
         }
-        return res.send(data);
+        return sendPosts(res, data);
       }
     });
   });
@@ -3808,7 +3780,7 @@ var getAllOfAnAuthorsPosts = function(req, res) { // this is the hack for "searc
               //
               if (!req.body.postRef[author.posts[pL[i].date][pL[i].num].post_id]) {
                 posts.push({
-                  body: author.posts[pL[i].date][pL[i].num].body,
+                  ...readContent(author.posts[pL[i].date][pL[i].num]),
                   tags: author.posts[pL[i].date][pL[i].num].tags,
                   title: author.posts[pL[i].date][pL[i].num].title,
                   url: author.posts[pL[i].date][pL[i].num].url,
@@ -3834,15 +3806,14 @@ var getAllOfAnAuthorsPosts = function(req, res) { // this is the hack for "searc
         if (req.body.needAuthorInfo) {
           data.authorInfo = getAuthorInfo(author, req);
         }
-        return res.send(data);
+        return sendPosts(res, data);
       }
     });
   });
 }
 
 var getAuthorInfo = function (author, req) {
-  var bio = author.bio;
-  if (typeof bio !== 'string') {bio = "";}
+  const bio = readContent(author.bio);
   var key = null;
   if (req.session.user) {
     var userID = getObjId(req.session.user._id);
@@ -3885,7 +3856,8 @@ var getSinglePostFromAuthorAndDate = function (req, res) {
             author.posts[req.body.date][0].author = author.username;
             author.posts[req.body.date][0]._id = author._id;
             author.posts[req.body.date][0].date = req.body.date;
-            data.posts = [author.posts[req.body.date][0]];
+            const post = author.posts[req.body.date][0];
+            data.posts = [{...post, ...readContent(post)}];
           } else {
             data.authorInfo = null;
             data.four04 = true;
@@ -3896,7 +3868,7 @@ var getSinglePostFromAuthorAndDate = function (req, res) {
         }
       }
       //
-      return res.send(data);
+      return sendPosts(res, data);
     });
   });
 }
@@ -3933,7 +3905,7 @@ var getAllOfAnAuthorsPostsWithTag = function (req, res) {
               if (found) {
                 if (!req.body.postRef[author.posts[pL[i].date][pL[i].num].post_id]) {
                   posts.push({
-                    body: author.posts[pL[i].date][pL[i].num].body,
+                    ...readContent(author.posts[pL[i].date][pL[i].num]),
                     tags: author.posts[pL[i].date][pL[i].num].tags,
                     title: author.posts[pL[i].date][pL[i].num].title,
                     url: author.posts[pL[i].date][pL[i].num].url,
@@ -3963,7 +3935,7 @@ var getAllOfAnAuthorsPostsWithTag = function (req, res) {
       if (req.body.needAuthorInfo) {
         data.authorInfo = getAuthorInfo(author, req);
       }
-      return res.send(data);
+      return sendPosts(res, data);
     });
   });
 }
@@ -4016,7 +3988,7 @@ var getNthPageOfTaggedPostsByAnyAuthor = function (req, res) {
         postsFromListOfAuthorsAndDates(req, res, errMsg, lookUpList, req.body.postRef, function (resp) {
           if (resp.error) {return sendError(req, res, errMsg+resp.error);}
           else {
-            return res.send({
+            return sendPosts(res, {
               error:false,
               posts: resp.posts,
               pages: totalPageCount,
@@ -4037,7 +4009,7 @@ var getAllPostsWithTagOnDate = function (req, res) {
     } else {
       filterMutedAuthors(req, res, errMsg, resp.authorList, function (authorList) {
         postsFromAuthorListAndDate(req, res, errMsg, authorList, req.body.date, req.body.postRef, function (resp) {
-          return res.send({error:false, posts:resp.posts,});
+          return sendPosts(res, {error:false, posts:resp.posts,});
         });
       });
     }
@@ -4081,7 +4053,7 @@ var getBookMarkedPosts = function (req, res) {
     } else {
       postsFromListOfAuthorsAndDates(req, res, errMsg, user.bookmarks, req.body.postRef, function (resp) {
         if (resp.error) {return sendError(req, res, errMsg+resp.error);}
-        else {return res.send({error:false, posts:resp.posts,});}
+        else {return sendPosts(res, {error:false, posts:resp.posts,});}
       });
     }
   });
@@ -4222,7 +4194,7 @@ const exportFields = [
   'following', 'muted', 'bookmarks', 'savedTags', 'collapsed', 'games.schlaunquer',
   'inbox.threads', 'inbox.list', 'inbox.updatedOn', 'inbox.pending',
   ...['colors', 'font', 'preset', 'font-family', 'font-size', 'line-height',
-    'letter-spacing', 'max-width', 'postsPerPage', ...Object.keys(toggleableSettings)]
+    'letter-spacing', 'max-width', 'postsPerPage', 'imagePreferences', ...Object.keys(toggleableSettings)]
     .map(name => 'settings.' + name)
 ];
 
@@ -4267,7 +4239,7 @@ app.get('/~getAllMyData', function(req, res) {
         const {name, unread, blocking, thread} = conversation;
         threads[id] = {name, unread, blocking, thread:thread
           .filter(message => !message.inbound || message.date <= today)
-          .map(({inbound, date, body}) => ({inbound, date, body}))};
+          .map(({inbound, date, body, mediaVersion}) => ({inbound, date, body, mediaVersion}))};
       }
       user.inbox = {list:box.list, threads};
     }

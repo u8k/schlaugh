@@ -227,7 +227,8 @@
     <button type="button"  class="below-editor-button-alt" id='write-post-button' onclick="showPostWriter()">new post</button>
     <button type="button"  class="below-editor-button-alt" id='promote-post-button' onclick="submitPost(false, false)">set to publish</button>
     <button type="button"  class="below-editor-button-alt" id='demote-post-button' onclick="submitPost(false, true)">demote to draft</button>
-    <button id='delete-pending-post' class="below-editor-button-alt removed" onclick="submitPost(true)">delete</button><br><br>
+    <button id='delete-pending-post' class="below-editor-button-alt removed" onclick="submitPost(true)">delete</button>
+    <div id="draft-links" class="post-width"></div><br>
     <text id="pending-post-link"></text>
   </div>
 
@@ -348,7 +349,7 @@
     <button id='back-to-inbox' onclick="closeThread()">back to inbox</button>
 
     <a id="thread-user-wrapper">
-      <img id="thread-pic" src="" alt="">
+      <img loading="lazy" referrerpolicy="no-referrer" id="thread-pic" alt="">
       <text id="thread-title"></text>
     </a>
     <text id='thread-status' class='removed'></text>
@@ -383,7 +384,7 @@
     <div id="user-image-center">
       <wrapper id="current-user-image-box">
         <text id="current-user-image-label">user image:</text>
-        <img id="current-user-image" class="removed user-pic" src="">
+        <img loading="lazy" referrerpolicy="no-referrer" id="current-user-image" class="removed user-pic">
         <div id="no-user-image"><br>(none)<br></div>
         <form action="javascript:void(0);" class="user-image-form">
           <label for="current-image-url">image url<a href="javascript:void(0);" onclick="imageUploadingExplain()" class="special clicky">(?)</a></label><br>
@@ -394,7 +395,7 @@
       </wrapper>
       <wrapper id="pending-user-image-box" class="removed">
         <text id="pending-user-image-label">pending image:</text>
-        <img id="pending-user-image" class="removed user-pic" src="">
+        <img loading="lazy" referrerpolicy="no-referrer" id="pending-user-image" class="removed user-pic">
         <form action="javascript:void(0);" class="user-image-form">
           <label for="pending-image-url">image url<a href="javascript:void(0);" onclick="imageUploadingExplain()" class="special clicky">(?)</a></label><br>
           <input class="user-image-input" id="pending-image-url" type="text" name="pending-image-url" value=""><br>
@@ -434,12 +435,12 @@
       <text> at the top</text>
     </wrapper>
     <wrapper class="setting-wrapper">
-      <text>yesterday is to your </text>
+      <text>yesterday is to my </text>
       <select id="pagination-direction-toggle1" onchange="setPaginationDirection()">
         <option>left</option>
         <option>right</option>
       </select>
-      <text> and tomorrow is to your </text>
+      <text> and tomorrow is to my </text>
       <select id="pagination-direction-toggle2" onchange="setPaginationDirection()">
         <option>right</option>
         <option>left</option>
@@ -457,6 +458,18 @@
     <br><br>
     -->
 
+    <div id="image-settings-note">
+      <button type="button" class="special text-button" id="image-note-button" onclick="collapseNote('image-note-button','image-preferences',true,'image-settings-note')">image settings<icon id="image-preferences-note-top-plus" class="expand-button"></icon><icon id="image-preferences-note-top-minus" class="removed expand-button"></icon></button>
+      <innerNote class="removed" id="image-preferences">
+        <label>apply settings to
+          <select name="scope"><option value="account">my account</option><option value="device">this device only</option></select>
+        </label>
+        <label>automatically load images up to <input type="number" inputmode="decimal" min="0" max="1000" step="any" required name="megapixels"> megapixels</label><br>
+        ~*~ changes apply on refresh ~*~
+        <button type="button" class="text-button collapse-button-bottom filter-focus" id="image-preferences-note-close" onclick="collapseNote('image-note-button','image-preferences',false,'image-settings-note',true)"></button>
+      </innerNote>
+    </div>
+    <br>
     <text>allow search engines to index my profile:</text>
     <select id="allow-indexing-setting" onchange="toggleAllowIndexing()">
       <option>true</option>
@@ -530,6 +543,7 @@
 
     <button type="button"  class="below-editor-button" id='write-old-post-button' onclick="showWriter('old-post')">new edit</button>
     <button class="below-editor-button" id='delete-pending-old-post'>delete edit</button>
+    <div id="edit-links" class="post-width"></div>
   </div>
 
   <div id="old-post-writer" class="removed">
@@ -748,14 +762,14 @@
   <div id="tile-info" class="pop-up hidden">
     <form action="javascript:void(0);">
       <text id="tile-info-text"></text><br><br>
-      <img id="tile-info-pic" src="">
+      <img loading="lazy" referrerpolicy="no-referrer" id="tile-info-pic">
       <button onclick="closeTilePopUp();" type="submit">i have seen enough</button>
     </form>
   </div>
   <div id="schlaunquer-victor" class="pop-up hidden">
     <form action="javascript:void(0);">
       <text id="schlaunquer-victor-text"></text><br><br>
-      <img id="schlaunquer-victor-pic" class="removed" src="">
+      <img loading="lazy" referrerpolicy="no-referrer" id="schlaunquer-victor-pic" class="removed">
       <button onclick="closeVictory();" type="submit">wow</button>
     </form>
   </div>

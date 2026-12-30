@@ -38,7 +38,7 @@ window.addEventListener('beforeunload', function (e) {
   }
 });
 
-var submitPic = function (remove, pending) {
+var submitPic = async function (remove, pending) {
   loading();
   if (remove) {
     picURL = "";
@@ -46,6 +46,14 @@ var submitPic = function (remove, pending) {
     var picURL = $('pending-image-url').value;
   } else {
     var picURL = $('current-image-url').value;
+  }
+  if (picURL) {
+    picURL = pool.webURL(picURL);
+    const size = picURL && await media.measure(picURL, Date.now()+4000);
+    if (!size) return uiAlert('the url for image 1 seems to be invalid');
+    if (size.width*size.height > 2_000_000) {
+      return uiAlert(`oh wow i mean it's a lovely image but maybe it's a bit big don't you think maybe? I mean maybe you didn't know but this here user image is mostly gonna be displayed pretty small and i'd hate for you give us so many lovely pixels that we just throw out every time we display it`);
+    }
   }
   ajaxCall('/changePic', 'POST', {url:picURL, pending:pending}, function(json) {
     if (pending || !remove) {
@@ -68,7 +76,7 @@ var updateUserPic = function () {
   $("pending-image-url").value = glo.pendingUpdates.iconURI;
   $("current-image-url").value = glo.userPic;
   if (glo.pendingUpdates.iconURI) {
-    $("pending-user-image").setAttribute('src', glo.pendingUpdates.iconURI);
+    media.avatar($("pending-user-image"), glo.pendingUpdates.iconURI);
     $("pending-user-image").classList.remove('removed');
     $("submit-current-image").classList.add('removed');
     $('current-user-image-label').innerHTML = "current user image:";
@@ -80,7 +88,7 @@ var updateUserPic = function () {
     $('pending-user-image-box').classList.add('removed');
   }
   if (glo.userPic) {
-    $("current-user-image").setAttribute('src', glo.userPic);
+    media.avatar($("current-user-image"), glo.userPic);
     $("current-user-image").classList.remove('removed');
     $("remove-current-image").classList.remove('removed');
     $("no-user-image").classList.add('removed');
@@ -952,16 +960,57 @@ var changeFavicon = function (src) {
   link.id = 'dynamic-favicon';
   link.rel = 'icon';
   link.type = "image/png";
-  if (src) {link.href = src;}
+  if (src && media.avatarAllowed(src)) {link.href = src;}
   else {link.href = "/favicon.png";}
   if (oldLink) {document.head.removeChild(oldLink);}
   document.head.appendChild(link);
+}
+
+// Hold the writer through preparation AND the request. The overlay alone
+// does not prevent typing or a second keyboard submission.
+const savingWriters = new Set();
+async function saveWriter(kind, submit) {
+  if (savingWriters.has(kind)) return;
+  savingWriters.add(kind);
+  const panels = [$(kind+'-writer'), $(kind+'-preview')].filter(Boolean);
+  for (const panel of panels) panel.inert = true;
+  loading();
+  try {
+    return await submit();
+  } finally {
+    savingWriters.delete(kind);
+    for (const panel of panels) panel.inert = false;
+  }
+}
+
+function sendSave(url, data) {
+  return new Promise(resolve => {
+    // On validation and transport errors ajaxCall displays the error.
+    const xhr = ajaxCall(url, 'POST', data, resolve);
+    xhr?.addEventListener('loadend', () => resolve(null));
+  });
+}
+
+async function saveWithImages(url, data, callback) {
+  const field = url === '/postPost' ? 'body' : 'text';
+  const kind = field === 'body' ? 'post' : 'old-post';
+  const result = await saveWriter(kind, async () => {
+    if (data.onlyTheUrlHasBeenChanged) return sendSave(url, data);
+    const prepared = await media.prepare(data[field]);
+    if (!prepared) return;
+    return sendSave(url, {...data, [field]:prepared.text, imageSizes:prepared.imageSizes});
+  });
+  if (result) {
+    callback(result);
+    if (!result.deny && result.body) media.warnSubmission(result, kind === 'post' && !data.asDraft);
+  }
 }
 
 var ajaxCall = function(url, method, data, callback, shushError) {
   var xhttp = new XMLHttpRequest();
   xhttp.open(method, url, true);
   xhttp.setRequestHeader('Content-Type', 'application/json');
+  xhttp.setRequestHeader('X-Schlaugh-Content-Version', pool.contentVersion);
   xhttp.onreadystatechange = function() {
     if (this.readyState == 4) {
       if (this.status == 200) {
@@ -981,6 +1030,7 @@ var ajaxCall = function(url, method, data, callback, shushError) {
     }
   }
   xhttp.send(JSON.stringify(data));
+  return xhttp;
 }
 
 var insertStringIntoStringAtPos = function (stringOuter, stringInner, pos) {
@@ -1002,10 +1052,10 @@ var convertCut = function (string, id, expandable, pos) {
   pos = pos-3;
 
   // replace with a button and class/click stuff
-  var b = `button class='text-button special' onclick='$("`+id+`").classList.remove("removed"); this.classList.add("removed");'`;
+  var b = `button class='text-button special'`;
   string = insertStringIntoStringAtPos(string, b, pos);
   pos += b.length;
-  var buttonAndexpandIcon = `<icon class="expand-button">`+iconBank.expand+`</icon></button>`;
+  var buttonAndexpandIcon = `<icon class="expand-button"></icon></button>`;
 
   // find the closing cut tag
   var gap = string.substr(pos).search('</cut>');
@@ -1049,9 +1099,9 @@ var convertNote = function (string, id, elemCount, expandable, tagStartPos) {
 
   var preTag = string.substr(0,tagStartPos);
   var postTag = string.substr(innerStartPos);
-  var insert = `<button class="special text-button" id="`+id+"-"+elemCount+`" onclick="collapseNote('`+id+"-"+elemCount+`','`+id+"-"+(elemCount+1)+`', true, '`+id+`')">`+linkText
-    +`<icon id="`+id+"-"+(elemCount+1)+`-note-top-plus" class="expand-button">`+iconBank.expand+`</icon>`
-    +`<icon id="`+id+"-"+(elemCount+1)+`-note-top-minus" class="removed expand-button">`+iconBank.collapse+`</icon></button>`
+  var insert = `<button class="special text-button" id="`+id+"-"+elemCount+`">`+linkText
+    +`<icon id="`+id+"-"+(elemCount+1)+`-note-top-plus" class="expand-button"></icon>`
+    +`<icon id="`+id+"-"+(elemCount+1)+`-note-top-minus" class="removed expand-button"></icon></button>`
     +`<innerNote class="`+classAsign+`" id="`+id+"-"+(elemCount+1)+`">`;
 
   string = preTag+insert+postTag;
@@ -1061,40 +1111,10 @@ var convertNote = function (string, id, elemCount, expandable, tagStartPos) {
   //snip out the closing note tag
   string = string.substr(0,noteEndPos) + string.substr(noteEndPos+7);
   //
-  var innerNoteCollapseButtonAndClosingInnerNote = `<button onclick="collapseNote('`+id+"-"+elemCount+`', '`+id+"-"+(elemCount+1)+`', false, '`+id+`', true)" class="text-button collapse-button-bottom filter-focus" id="`+id+"-"+(elemCount+1)+`-note-close">`+iconBank.collapse+`</button></innerNote>`;
+  var innerNoteCollapseButtonAndClosingInnerNote = `<button class="text-button collapse-button-bottom filter-focus" id="`+id+"-"+(elemCount+1)+`-note-close"></button></innerNote>`;
   string = insertStringIntoStringAtPos(string, innerNoteCollapseButtonAndClosingInnerNote, noteEndPos);
   //
   return string;
-}
-
-var convertMaths = function (string, pos, macros) {
-  if (!pos) {pos = 0; macros = {};}
-
-  // find next opening latex tag
-  pos = string.indexOf("<latex>", pos);
-  if (pos === -1) {
-    return string;
-  }
-  // find the closing of the following "x" tag
-  pos = string.indexOf("'>", pos+7);
-  pos += 2;
-  var pre = string.substr(0, pos);
-  var close = string.indexOf("</x>", pos);
-  //
-  var theMath = string.substr(pos,close-pos);
-  theMath = katex.renderToString(theMath, {throwOnError: false, maxSize:2, macros:macros});
-  //
-  var post = string.substr(close);
-  //
-  string = pre + theMath + post;
-  //
-  return convertMaths(string, close, macros);
-}
-
-var convertSpoils = function (string) {
-  var modString = string.replace(/<\/spoil>/g, `</a>`);
-  modString = modString.replace(/<spoil>/g, `<a href="javascript:void(0);" onclick="toggleSpoil(this)" class='spoil text-button'>`);
-  return modString;
 }
 
 var toggleSpoil = function (elem) {
@@ -1176,52 +1196,14 @@ var swapInBrTagsButNotTweenLatexTags = function (string, prevClos) {
   }
 }
 
-var sanctionedTagRef = {
-  'b':true,
-  '/b':true,
-  'i':true,
-  '/i':true,
-  'u':true,
-  '/u':true,
-  's':true,
-  '/s':true,
-  'l':true,
-  '/l':true,
-  'c':true,
-  '/c':true,
-  'r':true,
-  '/r':true,
-  'cut':true,
-  '/cut':true,
-  'note':true,
-  '/note':true,
-  'code':true,
-  '/code':true,
-  'ascii':true,
-  '/ascii':true,
-  'secret':true,
-  '/secret':true,
-  'latex':true,
-  '/latex':true,
-  'spoil':true,
-  '/spoil':true,
-  'quote':true,
-  '/quote':true,
-  'li':true,
-  '/li':true,
-  'ul':true,
-  '/ul':true,
-  'ol':true,
-  '/ol':true,
-  'a':true,
-  '/a':true,
-  "img":true,
-  "br":true,
-  "br/":true,
-  "hr":true,
-  "hr/":true,
-  "hr /":true,
+// The browser parser has already checked the attributes. These tables
+// drive nesting repair, selective quoting and the generated controls.
+const sanctionedTagRef = Object.create(null);
+for (const tag of [...markup.formattingTags,'cut','note','code','latex','a']) {
+  sanctionedTagRef[tag] = sanctionedTagRef['/'+tag] = true;
 }
+const selfClosingTagRef = Object.assign(Object.create(null), {img:true, br:true, hr:true});
+Object.assign(sanctionedTagRef, selfClosingTagRef);
 var extraSanctionedTagRef = {
   "x":true,
   "icon":true,
@@ -1233,15 +1215,6 @@ var extraSanctionedTagRef = {
   "innerCut":true,
   "/innerCut":true,
 }
-var selfClosingTagRef = {
-  "img":true,
-  "br":true,
-  "br/":true,
-  "hr":true,
-  "hr/":true,
-  "hr /":true,
-}
-
 var tagsThatForceNewLine = {
   'l':true,
   '/l':true,
@@ -1297,24 +1270,10 @@ var deWeaveAndRemoveUnmatchedAndUnsanctinedTags = function (string, extracting, 
     var close = string.substr(pos).search(/[ >]/);
     var tag = string.substr(pos, close);
 
-    if (string[pos+close] === " ") {  // is that allowed?
-      if (tag === "img") {
-        // might be good to eventually handle this here, for now it's being taken care of by "screenInputTextForImagesAndLinks"
-      } else if (tag === "a") {
-        // likewise ^
-      } else if (tag === "note") {
-        if (string.substr(pos, 14) !== 'note linkText=') {
-          string = killBadTag(string, pos);
-          return deWeaveAndRemoveUnmatchedAndUnsanctinedTags(string, extracting, pos, tagStack);
-        }
-      } else if (tag === "hr" && string.substr(pos, close+3) === "hr />") {
-        tag = "hr /";
-        close+=2;
-
-      } else {
-        string = killBadTag(string, pos);
-        return deWeaveAndRemoveUnmatchedAndUnsanctinedTags(string, extracting, pos, tagStack);
-      }
+    if (string[pos+close] === " " && tag !== 'img' && tag !== 'a' &&
+        !string.startsWith('note linkText="',pos)) {
+      string = killBadTag(string, pos);
+      return deWeaveAndRemoveUnmatchedAndUnsanctinedTags(string, extracting, pos, tagStack);
     }
 
     // is this an allowed tag at all?
@@ -1328,7 +1287,10 @@ var deWeaveAndRemoveUnmatchedAndUnsanctinedTags = function (string, extracting, 
       }
       string = string.substr(0,pos) + tag + string.substr(pos+close);
       //
-      if (tag === "img") { close = string.substr(pos).search(/[>]/);}
+      if (tag === "img") {
+        close = string.indexOf(">", pos) - pos;
+        if (close < 0) return killBadTag(string, pos);
+      }
       //
       pos += close;
       //
@@ -1383,12 +1345,28 @@ var deWeaveAndRemoveUnmatchedAndUnsanctinedTags = function (string, extracting, 
   }
 }
 
-var prepTextForRender = function (string, id, expandableCutsAndNotes, extracting, pos, elemCount, tagStack, noteList) {
+function prepTextForRender(string, id, expandableCutsAndNotes, extracting) {
+  try {
+    const body = markup.screen(string).string;
+    return formatPost(body, id, expandableCutsAndNotes, extracting);
+  } catch (error) {
+    // A very deeply nested legacy post must not prevent the rest of the
+    // page or the author's editor from opening.
+    if (!(error instanceof RangeError) && error.name !== 'InternalError') throw error;
+    return extracting ? {error:"selection not found"} : {string:escHtml(string), noteList:[]};
+  }
+}
+
+var formatPost = function (string, id, expandableCutsAndNotes, extracting, pos, elemCount, tagStack, noteList) {
   // NOTE: this function is also called as a key part of selectiveQuote,
   // thus 'prepTextForRender' is not a great name for everything this boy does
 
   // init
   if (!pos) {
+    // Keep literal examples and TeX out of HTML parsing. KaTeX receives
+    // the original text after the DOM allowlist has been applied.
+    if (!extracting) string = string.replace(/<code>[\s\S]*?(?:<\/code>|$)|<latex>([\s\S]*?)(?:<\/latex>|$)/g,
+      (tag, math) => math === undefined ? tag : '<latex>'+escHtml(math)+'</latex>');
     string = convertCodes(string);
     //change /n for <br>
     string = swapInBrTagsButNotTweenLatexTags(string);
@@ -1424,8 +1402,6 @@ var prepTextForRender = function (string, id, expandableCutsAndNotes, extracting
       for (var i = tagStack.length-1; i > -1; i--) {
         string = string + "</"+tagStack[i].tag+">";
       }
-      string = convertSpoils(string);
-      string = convertMaths(string);
       return {string:string, noteList:noteList};
     }
   } else {
@@ -1548,19 +1524,6 @@ var prepTextForRender = function (string, id, expandableCutsAndNotes, extracting
             pos+=2;
             elemCount+=2;
           }
-        } else if (tag === "a" && !extracting) {          // if it's an "a", do link conversion stuff
-          var linkStart = pos+7;
-          //
-          if (string.substr(linkStart,1) !== "/" && string.substr(linkStart,4) !== "http") {
-            string = insertStringIntoStringAtPos(string, "/", linkStart);
-          }
-          //
-          var b = `class='clicky special ex-link' target="_blank" `;
-          if (string.substr(linkStart,1) === "/" || string.substr(linkStart,24) === "https://www.schlaugh.com" || string.substr(linkStart,19) === "http://schlaugh.com") {
-            b = `class='clicky special' target="_blank" `;
-          }
-          string = insertStringIntoStringAtPos(string, b, pos+1);
-          //
         } else if (tag === "a" && extracting && string.substr(pos,7) === ` href="`) {
                     // that last check there for ` href="` isn't strictly necesary, just another format enforcement
           var aClose = string.substr(pos+7).search(/"/)+8;
@@ -1614,7 +1577,7 @@ var prepTextForRender = function (string, id, expandableCutsAndNotes, extracting
         }
       }
     }
-    return prepTextForRender(string, id, expandableCutsAndNotes, extracting, pos, elemCount, tagStack, noteList);
+    return formatPost(string, id, expandableCutsAndNotes, extracting, pos, elemCount, tagStack, noteList);
   }
 }
 
@@ -1899,7 +1862,7 @@ var backToMain = function (event) {
 var renderFAQ = function () {
   var faqText = `<quote>how do I pronounce schlaugh?\n</quote>\nplease, do not pronounce schlaugh\n\n\n<quote>i'm new here, how do i find people?\n</quote>\nthe best way is word of mouth\n\nif you are here, it's because someone asked you to come. So start by following them. And maybe you see them interacting with people? And apparently they like this place enough to tell you about it, so try asking them who they recommend following\n\n\n<quote>but there's a tag system? does that help me find people? what is milkshake?!?!\n</quote>\ncorrect. You can tag a post, and then anyone on schlaugh can see it if they search for that tag. And you can search to see all previous posts with tag X\n\nthe <a href="https://www.schlaugh.com/~tagged/milkshake">milkshake</a> tag serves as a site-wide, schellingPoint tag\n\nnew users are, by default, tracking the tag for their <code>@[username]</code> and <code>milkshake</code>. But you can unfollow those tags if you'd prefer\n\n\n<quote>couldn't the site recommend me people? or just show me everyone? wouldn't that be easier?\n</quote>\nIt could! It would! But considering that the rest of the internet is already firehosing you in the face with infinite content, I thought it might be neat if there was one place that didn't.\n\nI'd rather err on the side of you seeing less content than you want, rather than more. It is intentionally a bit difficult to find people/content on here. It makes what you do find more valuable.\n\nmaximizing the time you spend on schlaugh is not the objective\n\n\n<quote>well then what is the objective?\n</quote>\nto incentivize you to write the writing that is most valuable for you to write and to read the writing that is most valuable for you to read\n\n\n<quote>how do i see who is following me?\n</quote>\nyou cant!\n\n\n<quote>...why not?\n</quote>\nSuppose you could. Someone could click follow, but then never actually read your posts. Or someone could be not following you, but still check your page every day. Whether someone is following you or not is a bad proxy for who is paying attention to you. You can get a better sense of that from who you regularly interact with.\n\nSchlaugh is not in the "inflate your self esteem with numbers" game, nor the "give you metrics to compare yourself to others" business. If you want to obsessively keep your own scorecard of all your interactions and generate statistics to make yourself feel bad, that's on you pal.\n\n\n<quote>how do you pronounce schlaugh?\n</quote>\nlike you are saying the name of fearsome dark wizard\n\n\n<quote>how do I reply to people?\n</quote>\nthere is no "reply" feature on schlaugh.\n\nThere is the "quote" format tag, but it's just a format tag. Quoting text you found on schlaugh is not privileged in any way above quoting text you found anywhere else. You can of course respond to anything you want to, but when you quote a schlaugh post, there is no notification sent to the author.\n\nWhen you click the quote button on schlaugh post, the tag for that author is added to your post. But you're under no obligation to leave that tag on your post. And no one is under any obligation to check their own tag to see if people are responding to them.\n\n<note linkText="also">\nif you only want to quote part of a post, you can select that part of the text prior to hitting the quote button. And if you want your quote to be wrapped up inside of a Note in your post, you can hold <code>Shift</code> while clicking the quote button. <note linkText="What's a note?">\nthis is\n\nexpanding sections that can be toggled open/closed in a post. Like a foot note, or end note, but found at neither the foot or end, so just a note.\n\n<note linkText="why would i want my quote in a note?">\nidk, it's an evolved convention amongst schlusers to wrap up the part of their post that is replying to one person. Don't feel like you have to format your posts this way!\n</note>\n</note>\n</note>\n\n<quote>so if someone is talking about me on schlaugh, i might not know about it?\n</quote>\nexactly! you don't even need an account for this feature! people can talk about you on schlaugh even if you've never heard of schlaugh! what people you don't know are saying about you on the internet is none of your business.\n\n\n<quote>with such limited feedback, why would i even want to post anything here?\n</quote>\nFor yourself. And your friends.\n\nPutting your thoughts in writing is worthwhile even if no one else ever reads it. And friendship via reading each other's thoughts is lovely.\n\nPerformative writing for large amorphous groups of strangers can also be valuable. There are other places on the internet for you to do that.\n\n\n<quote>i have a question that isn't answered here\n</quote>\n<i>please</i> contact the <a href="https://www.schlaugh.com/staff">official schlaugh staff account</a> either via private message or tagging a post with <code>schlaugh</code> or <code>staff</code>. Bug reports, feature requests, complaints, cool snake pictures, scathing personal criticisms, etc, are also all very much encouraged.\n\n\n<quote>k but the word schlaugh how do i say it\n</quote>\nremember when you were a small child and adults actively avoided using "big" words when speaking to you but you were reading well above your grade level so it was nearly always the case that your first encounter with new words was through reading and maybe you would stop to try to say it out loud or ask an adult but the thing about reading is that you do not at all need to know how the words sound, you can go straight from symbols on the page to meaning in your head, so there were many words that you knew well but had never heard until years later when you wanted to use it in conversation and only then realized you had no idea how to pronounce it?\n\nschlaugh is a quiet place for reading and writing\nthere is no need to talk\n\n`
 
-  $('faq').innerHTML = prepTextForRender(faqText, "faq").string;
+  media.render($('faq'), prepTextForRender(faqText, "faq").string);
 }
 
 var modKeyCheck = function (event, callback) {
@@ -2031,7 +1994,7 @@ var fetchAndRenderFollowingList = function () {
       name.innerHTML = followingList[i].name;
       var pic = document.createElement("img");
       pic.setAttribute('class', 'little-pic');
-      pic.setAttribute('src', followingList[i].pic);
+      media.avatar(pic, followingList[i].pic);
       link.appendChild(pic);
       link.appendChild(name);
       listing.appendChild(link);
@@ -2693,7 +2656,7 @@ var setAuthorHeader = function (loc, aInfo) {
 
   // pic
   if (aInfo.authorPic !== "") {
-    $("author-panel-pic-"+loc).setAttribute('src', aInfo.authorPic);
+    media.avatar($("author-panel-pic-"+loc), aInfo.authorPic);
     $("author-panel-pic-"+loc).classList.remove('removed');
   } else {
     $("author-panel-pic-"+loc).classList.add('removed');
@@ -2730,12 +2693,11 @@ var setAuthorHeader = function (loc, aInfo) {
   setEditBioButton(loc, aInfo);
 
   // header-right
-  if (aInfo.bio && aInfo.bio !== "") {
-    $("author-header-right-"+loc).innerHTML = prepTextForRender(aInfo.bio, aInfo.author+"-bio-"+loc).string;
-    $("author-header-right-"+loc).classList.remove('removed');
-  } else {
-    $("author-header-right-"+loc).classList.add('removed');
+  const bio = $("author-header-right-"+loc);
+  if (aInfo.bio?.body) {
+    media.render(bio, prepTextForRender(aInfo.bio.body, bio.id).string, aInfo.bio);
   }
+  bio.classList.toggle('removed', !aInfo.bio?.body);
   $("author-header-"+loc).classList.remove("removed")
 }
 
@@ -2839,7 +2801,7 @@ var setEditBioButton = function (loc, authInf) {
     $("edit-bio-button-"+loc).classList.add('removed');
   }
   // delete bio button
-  if (loc !== "edit" && glo.username && glo.username === authInf.author && authInf.bio && authInf.bio !== "") {
+  if (loc !== "edit" && glo.username && glo.username === authInf.author && authInf.bio?.body) {
     $("delete-bio-button-"+loc).classList.remove('removed');
   } else {
     $("delete-bio-button-"+loc).classList.add('removed');
@@ -2938,9 +2900,9 @@ var renderTagListing = function (tagName, count) {
     tagElem.setAttribute('href', '/~tagged/'+tagName);
   }
   if (count !== undefined) {
-    tagElem.innerHTML = tagName + "("+count+")";
+    tagElem.textContent = tagName + "("+count+")";
   } else {
-    tagElem.innerHTML = tagName;
+    tagElem.textContent = tagName;
   }
   (function (tagString) {
     tagElem.onclick = function(event){
@@ -2976,7 +2938,7 @@ var addToPostStash = function (postData, authorData) {
     ps[postData.post_id] = {
       post_id:postData.post_id,
       date:postData.date,
-      body:postData.body,
+      body:postData.body, imageSizes:postData.imageSizes, imageRevision:postData.imageRevision, legacyImages:postData.legacyImages,
       tags:postData.tags,
       title:postData.title,
       url:postData.url,
@@ -3221,7 +3183,7 @@ var renderOnePost = function (postData, type, postID) {
     // authorPic
     if (postData.authorPic && postData.authorPic !== "") {
       var authorPic = document.createElement("img");
-      authorPic.setAttribute('src', postData.authorPic);
+      media.avatar(authorPic, postData.authorPic);
       authorPic.setAttribute('class', 'author-pic');
       postHeaderRight.appendChild(authorPic);
     }
@@ -3247,7 +3209,7 @@ var renderOnePost = function (postData, type, postID) {
   // (must be appended after postHeaderRight ond then be displayed row-reversed to get the placement right)
   if (postData.title) {
     var title = document.createElement("text");
-    title.innerHTML = postData.title;
+    title.textContent = postData.title.replace(/&lt;/g,'<').replace(/&gt;/g,'>');
     title.setAttribute('class', 'post-title');
     // click handler goes here if we want that
     postHeader.appendChild(title);
@@ -3260,7 +3222,12 @@ var renderOnePost = function (postData, type, postID) {
   //
   collapseBtn.onclick = function (event) {collapsePost(uniqueID, postData.post_id, false);}
   //
-  body.innerHTML = preppedText.string;
+  const preview = type === 'preview' || type === 'preview-edit';
+  media.render(body, preppedText.string, preview ? {
+    ...postData,
+    preview:type === 'preview-edit' ? 'edit' : postData.draft ? 'draft' : 'scheduled'
+  } : postData,
+    preview ? $(type === 'preview' ? 'draft-links' : 'edit-links') : null);
   //
   if (glo.collapsed && glo.collapsed[postData.post_id]) {
     post.classList.add('faded');
@@ -3289,10 +3256,9 @@ var renderOnePost = function (postData, type, postID) {
   var datedOption = null;
   if (type === 'author' || type === 'preview-edit') {authorOption = {_id:postData._id, name:postData.author}}
   if (type === 'dated') {datedOption = postData.date;}
-  var tagString = formatTags(postData.tags, authorOption, datedOption);
   var tagElem = document.createElement("div");
   tagElem.setAttribute('class', 'tag-section reader-font');
-  tagElem.innerHTML = tagString;
+  tagElem.append(formatTags(postData.tags, authorOption, datedOption));
   post.appendChild(tagElem);
 
   // footer
@@ -3700,7 +3666,7 @@ var isQuotableSelection = function (postID, retry) {
 var quotePost = function (postData, selection, shiftDown, altDown) {
   showPostWriter(function () {
     if (!selection) {
-      selection = glo.postStash[postData.post_id].body;
+      selection = markup.screen(glo.postStash[postData.post_id].body).source;
     }
 
     if (altDown) {    // convert images to links
@@ -3952,6 +3918,7 @@ var deleteBio = function () {
 }
 
 var editPost = function (post) {
+  $('edit-links').replaceChildren();
   $('pending-post-edit').classList.remove("removed");
   $('author-header-edit').classList.add("removed");
   //
@@ -3965,7 +3932,7 @@ var editPost = function (post) {
     var savedPost = glo.pendingUpdates[post.date][0];
     $('old-post-editor').value = prepTextForEditor(savedPost.body);
     $("old-post-status").innerHTML = "pending edit for your post on "+post.date;
-    updatePendingEdit(savedPost);
+    updatePendingEdit({...savedPost, date:post.date});
     hideWriter('old-post');
     $('write-old-post-button').innerHTML = "edit edit";
     switchPanel("edit-panel");
@@ -3991,6 +3958,7 @@ var editPost = function (post) {
   // set submit button
   var data = {date: post.date, post_id:post.post_id}
   $('submit-editing-old-post').onclick = function () {
+    if (savingWriters.has('old-post')) return;
     data.text = $('old-post-editor').value;
     //
     if (!_npa(['glo','settings','isUsingHtmlEditorMode'])) {
@@ -4004,7 +3972,7 @@ var editPost = function (post) {
     // have changes been made?
 
     if (glo.postStash[post.post_id]) {   // make sure thing even exists first...
-      if (glo.postStash[post.post_id].body === data.text) {
+      if ((glo.postStash[post.post_id].body || "") === data.text) {
         var oldTitle = glo.postStash[post.post_id].title || "";
         if (oldTitle === data.title) {
           if (getTagString(glo.postStash[post.post_id].tags) === data.tags) {
@@ -4018,17 +3986,14 @@ var editPost = function (post) {
         }
       }
     }                                   // yes changes, send them
-    loading();
-    if (onlyTheUrlHasBeenChanged) {
-      data.onlyTheUrlHasBeenChanged = true;
-    }
-    ajaxCall("/editOldPost", 'POST', data, function(json) {
+    data.onlyTheUrlHasBeenChanged = onlyTheUrlHasBeenChanged;
+    saveWithImages("/editOldPost", {...data}, function(json) {
       if (json.deny) {loading(true); return uiAlert(json.deny);}
-      if (json.linkProblems) {uiAlert(json.linkProblems);}
       updatePendingEdit(json);
       if (!onlyTheUrlHasBeenChanged) {
         if (!glo.pendingUpdates[post.date]) {glo.pendingUpdates[post.date] = [{}];}
-        glo.pendingUpdates[post.date][0].body = json.body;
+        Object.assign(glo.pendingUpdates[post.date][0], {body:json.body,
+          imageSizes:json.imageSizes, imageRevision:json.imageRevision, legacyImages:false});
         glo.pendingUpdates[post.date][0].tags = json.tags;
         glo.pendingUpdates[post.date][0].title = json.title;
         glo.pendingUpdates[post.date][0].url = json.url;
@@ -4067,6 +4032,7 @@ var editPost = function (post) {
   }
   // set delete button
   $('delete-pending-old-post').onclick = function () {
+    if (savingWriters.has('old-post')) return;
     verify("you sure you want me should delete it?", null, null, function (result) {
       if (!result) {return;}
       loading();
@@ -4074,7 +4040,6 @@ var editPost = function (post) {
       data.tags = "";
       ajaxCall("/editOldPost", 'POST', data, function(json) {
         if (json.deny) {loading(true); return uiAlert(json.deny);}
-        if (json.linkProblems) {uiAlert(json.linkProblems);}
         glo.pendingUpdates[post.date] = null;
         updatePendingEdit(json);
         $('write-old-post-button').onclick = function () {
@@ -4087,6 +4052,7 @@ var editPost = function (post) {
 }
 
 var updatePendingEdit = function (post, bio) {
+  if (!post.body && !post.onlyTheUrlHasBeenChanged) $('edit-links').replaceChildren();
   if (post.body === "") {
     $('old-post-status').innerHTML = "no pending edit for your post on "+post.date;
     $('delete-pending-old-post').classList.add("removed");
@@ -4119,7 +4085,7 @@ var updatePendingEdit = function (post, bio) {
         _id: glo.userID,
         author: glo.username,
         authorPic: glo.userPic,
-        bio: post.body,
+        bio: {...post, preview:'bio'},
       });
     }
     else {
@@ -4137,6 +4103,7 @@ var updatePendingEdit = function (post, bio) {
 }
 
 var editBio = function () {
+  $('edit-links').replaceChildren();
   $('pending-post-edit').classList.add("removed");
   $('author-header-edit').classList.remove("removed");
   //
@@ -4147,15 +4114,15 @@ var editBio = function () {
   $("old-post-editor-meta").classList.add("removed");
   //
   if (glo.pendingUpdates['bio']) {
-    $('old-post-editor').value = prepTextForEditor(glo.pendingUpdates['bio']);
+    $('old-post-editor').value = prepTextForEditor(glo.pendingUpdates.bio.body);
     $("old-post-status").innerHTML = "pending bio edit:";
-    updatePendingEdit({body: glo.pendingUpdates['bio']}, true);
+    updatePendingEdit(glo.pendingUpdates.bio, true);
     hideWriter('old-post');
     $('write-old-post-button').innerHTML = "edit edit";
     switchPanel("edit-panel");
   } else {
     $("old-post-status").innerHTML = "no pending bio edit";
-    $('old-post-editor').value = prepTextForEditor(glo.bio);
+    $('old-post-editor').value = prepTextForEditor(glo.bio?.body);
     $('delete-pending-old-post').classList.add("removed");
     $('author-header-edit').classList.add("removed");
     $('write-old-post-button').innerHTML = "new edit";
@@ -4165,27 +4132,26 @@ var editBio = function () {
   // set submit button
   var data = {date: "bio", post_id:"bio"}
   $('submit-editing-old-post').onclick = function () {
+    if (savingWriters.has('old-post')) return;
     data.text = $('old-post-editor').value;
     //
     if (!_npa(['glo','settings','isUsingHtmlEditorMode'])) {
       data.text = convertMarkdownToHtml(data.text);
     }
     // have changes been made?
-    if (glo.bio === data.text) {
+    if ((glo.bio?.body || "") === data.text) {
       return hideWriter('old-post');
     }
-    loading();
-    ajaxCall("/editOldPost", 'POST', data, function(json) {
+    saveWithImages("/editOldPost", {...data}, function(json) {
       if (json.deny) {loading(true); return uiAlert(json.deny);}
-      if (json.linkProblems) {uiAlert(json.linkProblems);}
       updatePendingEdit(json, true);
-      glo.pendingUpdates['bio'] = json.body;
+      glo.pendingUpdates.bio = json;
     });
   }
   //set cancel button
   $('cancel-edit-button').onclick = function () {
-    if (glo.pendingUpdates['bio']) {var oldText = prepTextForEditor(glo.pendingUpdates['bio']);}
-    else {var oldText = prepTextForEditor(glo.bio);}
+    if (glo.pendingUpdates['bio']) {var oldText = prepTextForEditor(glo.pendingUpdates.bio.body);}
+    else {var oldText = prepTextForEditor(glo.bio?.body);}
     // have changes been made?
     if (oldText === $('old-post-editor').value) {return hideWriter('old-post');}
     verify("revert any unsaved changes?", null, null, function (result) {
@@ -4196,6 +4162,7 @@ var editBio = function () {
   }
   // set delete button
   $('delete-pending-old-post').onclick = function () {
+    if (savingWriters.has('old-post')) return;
     verify("you sure you want me should delete it?", null, null, function (result) {
       if (!result) {return;}
       loading();
@@ -4236,9 +4203,11 @@ var destroyAllChildrenOfElement = function (elem) {
 }
 
 var submitPost = function (remove, asDraft, asIs) { //also handles editing and deleting
-  var text = $('post-editor').value;
-  //
-  if (!_npa(['glo','settings','isUsingHtmlEditorMode'])) {
+  if (savingWriters.has('post')) return;
+  // Promote/demote from the saved post, independent of hidden form state.
+  const fromPreview = glo.pending && !glo.openEditors?.post;
+  var text = fromPreview ? glo.pending.body : $('post-editor').value;
+  if (!fromPreview && !_npa(['glo','settings','isUsingHtmlEditorMode'])) {
     text = convertMarkdownToHtml(text);
   }
   //
@@ -4253,7 +4222,7 @@ var submitPost = function (remove, asDraft, asIs) { //also handles editing and d
     return hideWriter('post');
   }
   // have changes been made?
-  if (!remove && glo.pending && glo.pending.body === text) {
+  if (!remove && glo.pending && (glo.pending.body || "") === text) {
     if (asDraft === glo.pending.draft) {
       if (glo.pending.title === title) {
         if (glo.pending.url === url) {
@@ -4277,19 +4246,16 @@ var submitPost = function (remove, asDraft, asIs) { //also handles editing and d
       });
     });
   } else {
-    loading();
     if (asIs) {
       if (glo.pending) {
         asDraft = glo.pending.draft
       }
       // else, defaults to asDraft = false
     }
-    ajaxCall("/postPost", 'POST', {body:text, tags:tags, title:title, url:url, key:glo.sessionKey, asDraft:asDraft}, function(json) {
+    saveWithImages("/postPost", {body:text, tags:tags, title:title, url:url, key:glo.sessionKey, asDraft:asDraft}, function(json) {
       if (json.deny) {loading(true); return uiAlert(json.deny);}
-      var popup = false;
-      if (json.linkProblems) {uiAlert(json.linkProblems); popup = true;}
       json.draft = asDraft;
-      updatePendingPost(json, popup);
+      updatePendingPost(json);
       // save tags on the post, if they have that setting on
       if (_npa(['glo','settings','autoSaveTagsOnUse'])) {
         for (var tagString in json.tags) {
@@ -4362,11 +4328,11 @@ var updatePendingPost = function (post, popup) {
     post.title = "";
     post.url = "";
   } else {
-    glo.pending = {};
-    glo.pending.body = post.body;
+    glo.pending = {body:post.body, imageSizes:post.imageSizes, imageRevision:post.imageRevision,
+      legacyImages:post.legacyImages};
     glo.pending.tags = post.tags;
-    glo.pending.title = post.title;
-    glo.pending.url = post.url;
+    glo.pending.title = post.title ?? "";
+    glo.pending.url = post.url ?? "";
     glo.pending.draft = post.draft;
 
     if (post.draft) {
@@ -4402,7 +4368,8 @@ var updatePendingPost = function (post, popup) {
   if (typeof post.url === 'undefined') {post.url = "";}
   $('url-input').value = post.url;
   var postData = {
-    body: post.body,
+    body: post.body, imageSizes:post.imageSizes, imageRevision:post.imageRevision, legacyImages:post.legacyImages,
+    draft: post.draft,
     tags: post.tags,
     title: post.title,
     url: post.url,
@@ -4443,25 +4410,18 @@ var cancelMessage = function () {
   });
 }
 
-var formatTags = function (tagRef, author, dated) {
-  var tags = "";
-  for (var tag in tagRef) {
-    if (tagRef.hasOwnProperty(tag)) {
-      if (author) {
-        tags += '<a class="special" onclick="tagClickHandler(event,`'+tag+'`,`'+author._id+'`,null);" href="/'+author.name+'/~tagged/'+tag+'">'+tag+'</a>, ';
-      } else if (dated) {
-        tags += '<a class="special" onclick="tagClickHandler(event,`'+tag+'`,null,`'+dated+'`);" href="/~tagged/'+tag+"/"+dated+'">'+tag+'</a>, ';
-      } else {
-        tags += '<a class="special" onclick="tagClickHandler(event,`'+tag+'`,null,null);" href="/~tagged/'+tag+'">'+tag+'</a>, ';
-      }
-    }
+function formatTags(tagRef, author, dated) {
+  const tags = document.createDocumentFragment();
+  for (const tag of Object.keys(tagRef || {})) {
+    tags.append(tags.firstChild ? ', ' : document.createElement('hr'));
+    const link = document.createElement('a');
+    link.className = 'special';
+    link.textContent = tag;
+    link.href = (author ? '/'+author.name : '')+'/~tagged/'+encodeURIComponent(tag)+(dated ? '/'+dated : '');
+    link.onclick = event => tagClickHandler(event, tag, author?._id, dated);
+    tags.append(link);
   }
-  if (tags.substr(tags.length-2, tags.length) === ", ") {
-    tags = tags.substr(0,tags.length-2);
-  }
-  //if (tags !== "") {return "</quote></r></c><br><hr><i><l>"+ tags+"</l></i>";}
-  if (tags !== "") {return "<hr>" + tags;}
-  else {return "";}
+  return tags;
 }
 
 var tagClickHandler = function (event, tag, author, date) {
@@ -4712,6 +4672,10 @@ var pingPong = function (key, delay) {
 // editor stuff
 var showWriter = function (kind) {
   if (!glo.openEditors) {glo.openEditors = {}}
+  if (kind === 'post' && !glo.openEditors.post && glo.pending) {
+    // A hidden textarea may have been restored by the browser on reload.
+    $('post-editor').value = prepTextForEditor(glo.pending.body);
+  }
   if (!isAnEditorOpen()) {
     document.body.onclick = function () {editorButtonManagement();}
   }
@@ -4878,35 +4842,14 @@ var hyperlink = function (src) {
     if (!linkText) {linkText = target}
     if (target) {
       linkText = convertLineBreaks(linkText);
-      checkLink(target, linkText, area, y, a, b);
+      insertLink(target, linkText, area, y, a, b);
       closePrompt($('link-prompt'));
     } else {
       exit();
     }
   }
 }
-var checkLink = function (target, linkText, area, y, a, b) {
-  var marget = target;
-  if (marget.slice(0,1) === "/") {marget = window.location.origin + marget}
-  else if (marget.slice(0,8) !== "https://" && marget.slice(0,7) !== "http://") {
-    marget = target = "http://" + marget;
-  }
-  /*
-  ajaxCall('/link', 'POST', {url:marget,}, function(json) {
-    if (json.linkProblems) {uiAlert(json.linkProblems);}
-    if (json.linkProblems) {
-      var cursorPos = getCursorPosition(area);
-      verify(json.linkProblems, null, null, function (res) {
-        if (!res) {
-          area.value = y;
-          setCursorPosition(area, a, b);
-        } else {
-          setCursorPosition(area, cursorPos.start, cursorPos.end);
-        }
-      });
-    }
-  });
-  */
+var insertLink = function (target, linkText, area, y, a, b) {
   var open = mdLib.link[1][0];
   var mid = mdLib.link[1][1];
   var close = mdLib.link[1][2];
@@ -4954,12 +4897,15 @@ var insertImage = function (src) {
       }
       var openTag = '\n'+open;
       if (a === 0 || y.substr(a-1,1) === "\n") {openTag = open}
-      //url += '"';
-      if (title) {
-        title = mid + title;
-      } else {title = "";}
+      // In Markdown the second separator is required even with no title.
+      if (mid === '|') {
+        if (alt && !title) title = mid;
+        else if (title) title = mid + title;
+      } else if (title) {
+        title = mid + title.replace(/"/g,'&quot;');
+      }
       if (alt) {
-        alt = mid2 +alt;
+        alt = mid2 + (mid === '|' ? alt : alt.replace(/"/g,'&quot;'));
       } else {alt = "";}
       var closeTag = close + '\n';
       if (y.substr(b,1) === "\n") {closeTag = close}
@@ -5209,6 +5155,9 @@ var mdLib = {
 var convertHtmlToMarkdown = function (string) {
   string = escapeMarkdown(string);
 
+  // The Markdown image grammar has a positional title before the alt text.
+  string = string.replace(markup.imageTags, (tag, src) =>
+    src && tag.startsWith('<img src="'+src+'" alt="') ? tag.replace('" alt="','" title="" alt="') : tag);
   string = mdImgConvert(string, 0, 1);
   string = mdLinkConvert(string, 0, 1);
   string = mdNoteConvert(string, 0, 1);
@@ -5569,17 +5518,22 @@ var mdImgConvert = function (string, pos, dir) {
     return mdImgConvert(string.substr(0, nextStart-1) + string.substr(nextStart), nextStart+1, dir);
   }
 
+  function caption(start,end) {
+    const value = string.substring(start,end);
+    return undo ? value.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"')
+      : value.replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  }
   if (nextMid !== -1) {
     if (scndnextMid !== -1) {
       string = string.substring(0,nextStart) + mdLib.img[(dir+1)%2][0] +
         escapeMarkdown(string.substring(nextStart+mdLib.img[dir][0].length, nextMid), 0,0,undo) + mdLib.img[(dir+1)%2][1] +
-        string.substring(nextMid+mdLib.img[dir][1].length, scndnextMid) + mdLib.img[(dir+1)%2][2] +
-        string.substring(scndnextMid+mdLib.img[dir][2].length, nextEnd) + mdLib.img[(dir+1)%2][3] +
+        caption(nextMid+mdLib.img[dir][1].length, scndnextMid) + mdLib.img[(dir+1)%2][2] +
+        caption(scndnextMid+mdLib.img[dir][2].length, nextEnd) + mdLib.img[(dir+1)%2][3] +
         string.substring(nextEnd+mdLib.img[dir][3].length);
     } else {
       string = string.substring(0,nextStart) + mdLib.img[(dir+1)%2][0] +
       escapeMarkdown(string.substring(nextStart+mdLib.img[dir][0].length, nextMid), 0,0,undo) + mdLib.img[(dir+1)%2][1] +
-      string.substring(nextMid+mdLib.img[dir][1].length, nextEnd) + mdLib.img[(dir+1)%2][3] +
+      caption(nextMid+mdLib.img[dir][1].length, nextEnd) + mdLib.img[(dir+1)%2][3] +
       string.substring(nextEnd+mdLib.img[dir][3].length);
     }
   } else {
@@ -5836,6 +5790,7 @@ var olHotKeyRouter = function (kind) {
 }
 
 var cancelEditor = function (kind) {
+  if (savingWriters.has(kind)) return;
   if (kind === "post") { return cancelPost();}
   if (kind === "message") { return cancelMessage();}
   if (kind === "old-post") { return $('cancel-edit-button').onclick();}
@@ -5884,6 +5839,7 @@ glo.editorHotKeys = {
 }
 
 var editorKeyHandler = function (event, kind) {
+  if (savingWriters.has(kind)) return;
   event.stopPropagation();
   if (event.key === "F2") { return showEditorHotkeyList(); }
   if (event.key === "Escape") { return cancelEditor(kind); }
@@ -5907,6 +5863,7 @@ var editorKeyHandler = function (event, kind) {
   }
 }
 var editorExtraKeyHandler = function (event, kind) {
+  if (savingWriters.has(kind)) return;
   event.stopPropagation();
   if (event.key === "Escape") { return cancelEditor(kind); }
   //
@@ -5954,9 +5911,13 @@ var hideCurrentThread = function (i) {
 }
 
 var openThread = function (i) {
+  if (savingWriters.has('message')) return;
+  const selected = glo.threads[i];
   // close/check for an already open thread
   if (closeThread()) {
     var actuallyOpenTheThread = function (i) {
+      if (glo.threads[i] !== selected) return;
+      if (!$(i+'-thread').hasChildNodes()) populateThread(i);
       updatePendingMessage(i);
       if (glo.threads[i].unread) {
         ajaxCall('/unread', 'POST', {_id:glo.threads[i]._id, bool:false}, function(json) {})
@@ -5996,7 +5957,7 @@ var openThread = function (i) {
       $("thread-title").innerHTML = glo.threads[i].name;
       // pic
       if (glo.threads[i].image && glo.threads[i].image !== "") {
-        $("thread-pic").setAttribute('src', glo.threads[i].image);
+        media.avatar($("thread-pic"), glo.threads[i].image);
         $("thread-pic").setAttribute('alt', "the profile picture of "+glo.threads[i].name);
         $("thread-pic").classList.remove('removed');
       } else {
@@ -6044,7 +6005,7 @@ var updatePendingMessage = function (index) {
     $('pending-message').classList.remove('removed');
     $('write-message-button').innerHTML = "edit message";
     $('pending-message-status').innerHTML = "pending message:";
-    $('pending-message').innerHTML = prepTextForRender(pending, 'pending-message').string;
+    media.render($('pending-message'), prepTextForRender(pending, 'pending-message').string, last);
   } else {
     $('delete-message').classList.add('removed');
     $('pending-message').classList.add('removed');
@@ -6058,6 +6019,7 @@ var updatePendingMessage = function (index) {
 }
 
 var submitMessage = function (remove) {  //also handles editing and deleting
+  if (savingWriters.has('message')) return;
   var i = glo.activeThreadIndex;
   if (remove) {
     verify("you sure you want me should delete it?", null, null, function (result) {
@@ -6093,58 +6055,35 @@ var submitMessage = function (remove) {  //also handles editing and deleting
     if (text === "") {return hideWriter('message');}
     // have changes been made?
     if (glo.threads[i].thread[glo.threads[i].thread.length-1]) {
-      if (glo.threads[i].thread[glo.threads[i].thread.length-1].body === text) {
+      if ((glo.threads[i].thread[glo.threads[i].thread.length-1].body || "") === text) {
         return hideWriter('message');
       }
     }
     if (!glo.threads[i].key) {return uiAlert("you cannot message the person you are trying to message, you shouldn't have this option at all, sorry this is a (strange)bug please note all details and tell staff, sorry");}
     //
-    loading();
-
-
-    var parsedMessage = pool.screenInputTextForImagesAndLinks(text);
-
-    // fudge, need to call the backend for link checking here, parsedMessage.linkList
-
-    if (parsedMessage.imgList.length !== 0) {
-      ajaxCall('/image', 'POST', parsedMessage.imgList, function(json) {
-        encryptAndSend(parsedMessage.string);
-      });
-    } else {encryptAndSend(parsedMessage.string);}
+    return saveWriter('message', async () => {
+      const prepared = await media.prepare(text);
+      if (!prepared) return;
+      const content = {body:prepared.text, imageSizes:prepared.imageSizes};
+      const plaintext = JSON.stringify(content);
+      const thread = glo.threads[i];
+      let reply;
+      do {
+        const encrypted = await encrypt(plaintext, glo.keys.pubKey, thread.key);
+        if (!encrypted || thread !== glo.threads[i]) return;
+        reply = await sendSave('/inbox', {recipient:thread._id, ...encrypted});
+        if (reply?.reKey) thread.key = reply.reKey;
+      } while (reply?.reKey);
+      if (!reply || thread !== glo.threads[i]) return;
+      const last = thread.thread.at(-1);
+      if (last?.date === pool.getCurDate(-1)) Object.assign(last,content,{legacyImages:false});
+      else thread.thread.push({inbound:false, date:pool.getCurDate(-1), ...content});
+      return true;
+    }).then(saved => {
+      if (saved && glo.activeThreadIndex === i) updatePendingMessage(i);
+    });
   }
 }
-var encryptAndSend = function (messageBody) {
-  var i = glo.activeThreadIndex;
-
-  encrypt(messageBody, glo.keys.pubKey, glo.threads[i].key, function (encSenderText, encRecText) {
-    var data = {
-      recipient: glo.threads[i]._id,
-      encSenderText: encSenderText,
-      encRecText: encRecText,
-    };
-    ajaxCall('/inbox', 'POST', data, function(json) {
-      if (json.reKey) {
-        glo.threads[i].key = json.reKey;
-        return submitMessage();
-      } else {
-        var len = glo.threads[i].thread.length-1;
-        var last = glo.threads[i].thread[len];
-        // is the thread's last message already a pending message?
-        if (last && last.date === pool.getCurDate(-1)) {
-          last.body = messageBody;         //overwrite
-        } else {
-          glo.threads[i].thread.push({
-            inbound: false,
-            date: pool.getCurDate(-1),
-            body: messageBody,
-          });
-        }
-        updatePendingMessage(i);
-      }
-    });
-  });
-}
-
 var checkForThread = function (user) {
   // if the thread already exists, open it
   if (glo.threadRef[user._id] !== undefined) {openThread(glo.threadRef[user._id]);}
@@ -6185,7 +6124,7 @@ var createMessage = function (i, j) {
     message.appendChild(dateStamp);
     var body = document.createElement("div");
     body.setAttribute('class', 'reader-font');
-    body.innerHTML = prepTextForRender(x.body, uniqueID).string;
+    media.render(body, prepTextForRender(x.body, uniqueID).string, x);
     message.appendChild(body);
   }
 }
@@ -6217,8 +6156,6 @@ var createThread = function (i, top) {
   thread.setAttribute('class', 'thread removed');
   thread.setAttribute('id', i+'-thread');
   $('thread-box').appendChild(thread);
-  //
-  populateThread(i);
 }
 
 var populateThread = function (i) {
@@ -6232,6 +6169,9 @@ var populateThread = function (i) {
 
 var populateThreadlist = function () {
   destroyAllChildrenOfElement($("thread-list"));
+  destroyAllChildrenOfElement($("thread-box"));
+  glo.unread = 0;
+  $("inbox-panel-button").classList.remove("special");
   var noThreads = true;
   for (var i = 0; i < glo.threads.length; i++) {
     if (glo.threads[i].thread.length !== 0) {
@@ -6304,20 +6244,17 @@ var block = function (threadIndex) {
 // encryption stuff
 openpgp.initWorker({ path:'/openpgp.worker.min.js' });
 
-var encrypt = function (text, senderPubKey, recipientPubKey, callback) {
-  openpgp.encrypt({
-    data: text,
-    publicKeys: openpgp.key.readArmored(senderPubKey).keys,
-  }).then(function(encryptedDataSender) {
-    openpgp.encrypt({
-      data: text,
-      publicKeys: openpgp.key.readArmored(recipientPubKey).keys,
-    }).then(function(encryptedDataRecipient) {
-      callback(encryptedDataSender.data, encryptedDataRecipient.data);
-    },function (err) {            // callback for failed decryption
-      return uiAlert("error, sorry! something went wrong with the encryption, please show this to staff");
+async function encrypt(text, senderPubKey, recipientPubKey) {
+  try {
+    const seal = key => openpgp.encrypt({
+      data:text, publicKeys:openpgp.key.readArmored(key).keys
     });
-  });
+    const sender = await seal(senderPubKey);
+    const recipient = await seal(recipientPubKey);
+    return {encSenderText:sender.data, encRecText:recipient.data};
+  } catch {
+    uiAlert("error, sorry! something went wrong with the encryption, please show this to staff");
+  }
 }
 
 var decryptPrivKey = function (pass, privKey) {
@@ -6366,6 +6303,7 @@ var verifyPass = function (callback) {      // for decryption
 
 var unlockInbox = function (pass, callback) {     // decrypts all messages
         // assumes password has already been validated
+  const threads = glo.threads;
   var key = decryptPrivKey(pass, glo.keys.privKey);
   // each thread
   var threadCount = glo.threads.length;
@@ -6378,23 +6316,18 @@ var unlockInbox = function (pass, callback) {     // decrypts all messages
       for (var j = 0; j < glo.threads[i].thread.length; j++) {
         (function (i,j) {
           decrypt(glo.threads[i].thread[j].body, key, function (text, err) {
+            if (glo.threads !== threads) return;
             if (err) {
               glo.threads[i].thread[j].body = "<c>***unable to decrypt message***</c>";
             } else {
-              var parsedMessage = pool.screenInputTextForImagesAndLinks(text);
-              glo.threads[i].thread[j].body = parsedMessage.string;
-
-              // image/link validation goes here
-              // parsedMessage.imgList
-              // parsedMessage.linkList
-              // or do we even need to do links here? worst case it's just a broken link?
+              const message = threads[i].thread[j];
+              Object.assign(message, media.unpackMessage(message,text));
             }
 
 
             msgCount[i]--;
             if (msgCount[i] === 0) {
               glo.threads[i].locked = false;
-              populateThread(i);
               threadCount--;
               if (threadCount === 0) {
                 if (callback) {
@@ -6597,6 +6530,7 @@ var parseUserData = function (data) { // also sets glos and does some init "stuf
   glo.games = data.games;
   glo.threadRef = {};
   glo.settings = data.settings;
+  media.configure(data.userID, data.settings?.imagePreferences);
   glo.pending = data.pending;
   glo.pendingUpdates = data.pendingUpdates;
   glo.userPic = data.userPic;
@@ -6893,13 +6827,17 @@ var manageSchlaupdateClock = function () {
 
 var performFrontEndSchlaupdate = function () {
   if (glo.username) {
-    if (isAnEditorOpen()) {
-      uiAlert(`It's Schlaupdate isn't it? Isn't it Schlaupdate?<br><br>And it seems you have an editor open, potentially holding unsaved changes! Just a heads up, if you submit the text in the editor, it will now be scheduled to post for the <i>next</i> schlaugh day, not this day that just started right now. If you had previously submitted a prior version of that post/message, then that will have just published/sent for today.`, null, null, true)
+    if (isAnEditorOpen() || savingWriters.size) {
+      uiAlert(`It's Schlaupdate isn't it? Isn't it Schlaupdate?<br><br>And it seems you have an editor open, potentially holding unsaved changes! Just a heads up, if you submit the text in the editor, it will now be scheduled to post for the <i>next</i> schlaugh day, not this day that just started right now. If you had previously submitted a prior version of any post/messages, then they will have just published/sent for today. You might want to go look at what got posted in case you want to take down the unfinished version, idk`, null, null, true)
     } else {
       if (glo.pending && !glo.pending.draft) {
         updatePendingPost(null);  // removes a saved pending post, now that it's published
       }
       ajaxCall('/getInbox', 'POST', {}, function(json) {
+        // The order may have changed while the request was outstanding.
+        // Never rebind an open editor or decrypted DOM to a new recipient.
+        if (isAnEditorOpen() || savingWriters.size) return;
+        if (glo.activeThreadIndex !== undefined) hideCurrentThread(glo.activeThreadIndex);
         glo.threads = json.threads;
         glo.threadRef = {};
         populateThreadlist();
@@ -6957,7 +6895,7 @@ var verifyEmailExplain = function () {
 }
 
 var imageUploadingExplain = function () {
-  uiAlert(`schlaugh does not support directly uploading images. You'll need to upload your image elsewhere(such as <a class='special' href="https://imgur.com/upload" target="_blank">imgur</a>), and then provide a link to the image file<br><br>please note that the link you provide must be directly to an image <i>file</i>, not a webpage. As in, right click on your image and click "copy image address", to get a link that ends with a file extension, like "png", "gif", "jpg", etc`);
+  uiAlert(`schlaugh does not support directly uploading images. You'll need to upload your image elsewhere(such as <a class='special' href="https://imgur.com/upload" target="_blank">imgur</a>), and then provide a link to the image file<br><br>please note that the link you provide must be directly to an image <i>file</i>, not a webpage. As in, right click on your image and click "copy image address"`);
 }
 
 var optionalEmailExplain = function () {
@@ -7346,8 +7284,9 @@ var displayImgurList = function () {
         imageList.appendChild(imageItem);
         //
         var imageLink = document.createElement('a');
-        imageLink.innerHTML = postList[i].matches[j];
-        imageLink.href = postList[i].matches[j];
+        imageLink.textContent = postList[i].matches[j];
+        const url = pool.webURL(postList[i].matches[j]);
+        if (url) imageLink.href = url;
         imageLink.setAttribute('class', 'special');
         imageItem.appendChild(imageLink);
         //
@@ -7355,6 +7294,7 @@ var displayImgurList = function () {
         downloadButton.innerHTML = "(download)";
         var pattern = /com\/([^./]+)\./;
         var match = pattern.exec(postList[i].matches[j]);
+        if (!match || !url) continue;
         var extractedPart = match[1];
         (function (uri, fileName) {
           downloadButton.onclick = function () {

@@ -1,0 +1,451 @@
+<!doctype html>
+<meta charset="utf-8">
+<!-- styles -->
+<script src="/public/pool.js"></script>
+<script src="/public/media.js"></script>
+<script>const openpgp = {initWorker() {}};</script>
+<script src="/public/katex.min.js"></script>
+<script src="/public/main.js"></script>
+<script src="/public/admin.js"></script>
+<input id="current-image-url" value="/fixture.png">
+<!-- inbox -->
+<button id="inbox-panel-button"></button>
+<!-- writer -->
+<div id="edit-links"></div>
+<!-- settings -->
+<div id="test"></div>
+<script>
+async function test() {
+  const box = document.getElementById('test');
+  const loaded = img => img.complete && img.naturalWidth ? Promise.resolve() : new Promise((resolve,reject) => {
+    img.addEventListener('load',resolve);
+    img.addEventListener('error',reject);
+  });
+  const assert = (condition, label) => { if (!condition) throw new Error(label+' '+box.innerHTML); };
+  const prepare = async text => {
+    const result = await media.prepare(text);
+    return {body:result.text,imageSizes:result.imageSizes,imageRevision:"a".repeat(32)};
+  };
+  const map = '<img src="/map.png" title="Earth" alt="map">';
+  const mapPost = {body:map,imageSizes:[{width:10000,height:5000}]};
+  const text = '<a href="/staff">staff'+map+'</a>';
+  const html = prepTextForRender(text, 'sample').string;
+  media.configure('test');
+  $('write-panel').classList.remove('removed');
+  if (sessionStorage.getItem('reload')) {
+    media.render(box,map,mapPost);
+    await new Promise(resolve => setTimeout(resolve,150));
+    assert(box.querySelector('img'), 'remember after reload');
+    glo.settings = {isUsingHtmlEditorMode:true};
+    glo.username = 'tester';
+    glo.debugMode = true;
+    loading = () => {};
+    verify = () => {throw Error('unexpected discard prompt');};
+    const editor = $('post-editor');
+    const body = '<a href="/staff">link</a>\n\n<img src="/manual.png">\n\nI <3 this\n';
+    for (const draft of [true,false]) {
+      updatePendingPost({body,draft,title:'',tags:{},url:draft ? null : ''});
+      // Simulate a browser restoring a flattened value into the hidden field.
+      editor.value = body.replace(/\n/g,'');
+      showPostWriter();
+      assert(editor.value === body,'first edit keeps blank lines');
+      cancelPost();
+      assert(!glo.openEditors.post,'unchanged cancel');
+      showPostWriter();
+      editor.value += 'new writing';
+      showPostWriter();
+      assert(editor.value === body+'new writing','open editor keeps changes');
+      updatePendingPost(glo.pending);
+      editor.value = body.replace(/\n/g,'');
+      let submitted;
+      media.configure('manual',{megapixels:0});
+      ajaxCall = (path,method,data,callback) => {submitted = data; callback(data);};
+      submitPost(false,!draft);
+      await new Promise(resolve => setTimeout(resolve,0));
+      assert(submitted.body === body && submitted.asDraft === !draft,'promote/demote saved body');
+    }
+    return 'passed';
+  }
+  const failed = tests.flatMap(([a,b],i) => a === b ? [] : [i]);
+  // Existing selective-quote failures also present on the parent commit.
+  assert(failed.every(i => [76,91,106,107,108,113].includes(i)), 'admin regressions '+failed);
+  for (const text of ['I <3 you', '2 < 3', '<img src="/unfinished', '<a href="/unfinished', '<not']) {
+    const saved = await prepare(text);
+    assert(saved.body === text && prepTextForEditor(saved.body) === text,'preserve draft '+text);
+    assert(media.unpackMessage({mediaVersion:1},JSON.stringify(saved)).body === text,'editable message');
+  }
+  const note = '((Spoilers for "Dune"|secret))';
+  const legacyNote = '<note linkText="Spoilers for "Dune"">secret</note>';
+  const savedNote = await prepare(convertMarkdownToHtml(note));
+  assert(prepTextForEditor(savedNote.body) === note,'quoted note round trip');
+  for (const body of [legacyNote,savedNote.body]) {
+    media.render(box,prepTextForRender(body,'test').string);
+    const button = box.querySelector('button');
+    assert(button?.textContent === 'Spoilers for "Dune"' && !box.innerText.includes('secret'),'collapsed note');
+    button.click();
+    assert(box.innerText.includes('secret'),'reveal quoted note');
+  }
+  const hiddenNote = legacyNote.replace('secret','<img src="/hidden-note.png">');
+  media.render(box,prepTextForRender(hiddenNote,'test').string,{body:hiddenNote,legacyImages:true});
+  assert(box.querySelector('innernote.removed img'),'legacy note image stays hidden');
+  await new Promise(resolve => setTimeout(resolve,100));
+  // The editor accepts only the complete, quoted attribute grammar.
+  for (const raw of [
+    '<img src="/disallowed.png" width="3" height="4">',
+    '<img src="/disallowed.png" data-unmeasured="1">',
+    '<img src="/disallowed.png" alt="a" ALT="b">',
+    '<img src="/disallowed.png" style="display:none">',
+    '<img src="/disallowed.png" srcset="/more.png">',
+    '<img src="/disallowed.png" hidden>',
+    '<img src="/disallowed.png" id=bad>',
+    '<a href="/staff" download>staff</a>',
+    '<a href="/staff" title="extra">staff</a>',
+    '<a href="/staff" rel="other">staff</a>'
+  ]) {
+    const parsed = markup.screen(raw);
+    media.render(box,prepTextForRender(raw,'id').string,{body:raw,legacyImages:true});
+    assert(!box.querySelector('img,a'),'stored attributes rejected '+raw);
+    assert(parsed.error && !parsed.imgList.length && !parsed.linkList.length,raw);
+  }
+  for (const raw of ['draft <img src="/disallowed.png"', '<img src="/disallowed.png" hidden>',
+      '<img src="/disallowed.png" id=bad>', '<a href="/staff" download>staff</a>']) {
+    media.render(box,prepTextForRender(raw,'id').string);
+    assert(!box.querySelector('img,a'),'malformed markup rendered');
+  }
+  const prose = '<IMG alt="A < B" src="/caption.png" title="B > A">';
+  const captionPost = await prepare(prose), caption = captionPost.body;
+  media.render(box,prepTextForRender(caption,'id').string,captionPost);
+  const photo = box.querySelector('img');
+  assert(prepTextForEditor(caption) === '{{/caption.png|B > A|A < B}}','readable captions');
+  assert(prepTextForEditor('<img src="/caption.png" alt="A &lt; B">') === '{{/caption.png||A < B}}','alt without title');
+  assert(photo.alt === 'A < B' && photo.title === 'B > A', 'quoted delimiters');
+  assert((await prepare(convertMarkdownToHtml(prepTextForEditor(caption)))).body === caption, 'caption round trip');
+  media.render(box,'<b title="extra" style="display:none">ok</b><section>not allowed</section>');
+  assert(!box.querySelector('section') && !box.querySelector('b').attributes.length,'final allowlist');
+  media.render(box,prepTextForRender('<note linkText="<b>show</b>">body</note><cut>more</cut>extra','test').string);
+  box.querySelector('button').click();
+  assert(!box.querySelector('innernote').classList.contains('removed'),'note opens');
+  box.querySelector('.collapse-button-bottom').click();
+  assert(box.querySelector('innernote').classList.contains('removed'),'note closes');
+  box.querySelector('innercut').previousElementSibling.click();
+  assert(!box.querySelector('innercut').classList.contains('removed'),'cut opens');
+  media.render(box,prepTextForRender('<latex>x < y</latex>', 'test').string);
+  assert(box.querySelector('.katex'),'math');
+  $('image-note-button').click();
+  assert(!$('image-preferences').classList.contains('removed'),'opened note');
+  $('image-preferences-note-close').click();
+  assert($('image-preferences').classList.contains('removed'),'closed note');
+  media.render(box,html,mapPost,$('draft-links'));
+  assert(!box.querySelector('img') && box.querySelector('.load-image'), 'map held');
+  const reveal = $('draft-links').querySelector('button');
+  assert(reveal.textContent === 'see all links' && !box.querySelector('details'),'draft control');
+  reveal.click();
+  assert(!reveal.isConnected && $('draft-links').querySelector('.post a').href.endsWith('/staff'),'draft links');
+  let help;
+  uiAlert = message => {help = message;};
+  $('draft-links').querySelector('u button').click();
+  assert(help.includes('theoretically'),'link help');
+  $('draft-links').querySelector('.collapse-button-bottom').click();
+  assert(reveal.isConnected && document.activeElement === reveal, 'collapse draft links');
+  reveal.click();
+  assert($('draft-links').querySelector('.post a'), 'reopen draft links');
+  const held = box.querySelector('.held-image');
+  assert(held.offsetWidth === 200 && held.offsetHeight === 200, 'image box size');
+  held.querySelector('.image-help').click();
+  assert(help.includes('50 megapixels, which is above the default limit of 25') && !box.querySelector('img'),'image help');
+  assert(map === '<img src="/map.png" title="Earth" alt="map">','strip');
+  await new Promise(resolve => setTimeout(resolve,250));
+  await fetch('/click',{method:'POST',body:''});
+  box.querySelector('button').click();
+  assert(box.querySelector('img').loading === 'lazy', 'lazy');
+  assert(box.querySelector('img').referrerPolicy === 'no-referrer', 'referrer');
+  await loaded(box.querySelector('img'));
+  assert(!box.querySelector('.held-image'), 'successful load replaces box');
+  media.render(box,map,mapPost);
+  await new Promise(resolve => setTimeout(resolve,100));
+  assert(box.querySelector('.load-image'), 'draft click forgotten');
+  box.querySelector('.load-image').click();
+  media.render(box,map,mapPost,$('draft-links'));
+  await new Promise(resolve => setTimeout(resolve,100));
+  assert(box.querySelector('.load-image'), 'draft ignores existing approval');
+  media.render(box,map,{body:map,imageSizes:[{width:12000,height:5000}]});
+  assert(box.querySelector('img'), 'remember by URL');
+  const prepared = await prepare('<img src="/probe.png">');
+  assert(prepared.imageSizes[0].width === 40 && prepared.imageSizes[0].height === 30, 'dimensions');
+  media.render(box,prepared.body,prepared);
+  assert(box.querySelector('img'), 'ordinary');
+  const legacy = '<img src="/legacy.png">';
+  media.render(box,legacy,{body:legacy,legacyImages:true});
+  assert(box.querySelector('img'), 'legacy');
+  const direct = '<img src="/disallowed.png">';
+  for (const data of [undefined, {body:direct}, {body:direct,imageSizes:[]},
+      {body:direct,imageSizes:[null]}, {body:direct,imageSizes:[{width:"3",height:2}]},
+      media.unpackMessage({mediaVersion:1},direct),
+      media.unpackMessage({mediaVersion:1},JSON.stringify({body:direct,legacyImages:true,imageSizes:[]}))]) {
+    media.render(box,direct,data);
+    assert(!box.querySelector('img') && box.querySelector('.load-image'),'missing size held');
+  }
+  assert(media.unpackMessage({},legacy).legacyImages,'legacy encrypted message');
+  media.render(box,'<a href="//example.org">test</a>');
+  assert(!box.querySelector('[href]'),'invalid URL');
+  for (const raw of ['//example.org','data:text/plain,abc','javascript:void(0)','https://','http://foo@example.org']) {
+    assert(!pool.webURL(raw),raw);
+  }
+  assert(pool.webURL('example.org') === 'https://example.org','default HTTPS');
+  assert(pool.webURL('/staff') === '/staff','short link');
+  const code = '<code><img src="/code.png"></code>';
+  assert((await prepare(code)).body === code,'code sample');
+  glo.userID = 'reader';
+  const small = '<img src="/private.png">';
+  const smallPost = {body:small,imageSizes:[{width:10,height:10}],imageRevision:'b'.repeat(32)};
+  media.render(box,small,smallPost);
+  await loaded(box.querySelector('img'));
+  media.render(box,small,{post_id:'private',...smallPost,private:true});
+  await loaded(box.querySelector('img'));
+  assert(prepTextForEditor(map) === '{{/map.png|Earth|map}}', 'markdown round trip');
+  media.render(box,prepTextForRender('<a href="example.org">test</a>', 'test').string);
+  assert(box.querySelector('a.ex-link').href === 'https://example.org/', 'external link');
+
+  const avatar = new Image();
+  media.avatar(avatar, '/avatar.png');
+  assert(avatar.loading === 'lazy' && avatar.referrerPolicy === 'no-referrer','avatar attributes');
+  media.render(box,prepTextForRender('<spoil>surprise</spoil>', 'test').string);
+  box.querySelector('a').click();
+  assert(!box.querySelector('.spoil'), 'spoiler toggle');
+  async function change(name,value) {
+    const target = document.querySelector('[name='+name+']');
+    target.value = value;
+    await $('image-preferences').onchange({target});
+  }
+  const scope = document.querySelector('[name=scope]');
+  assert(scope.value === 'account','default account');
+  const originalFetch = window.fetch;
+  let account;
+  window.fetch = async (url, options) => {
+    assert(url === '/image-settings', 'account save');
+    account = JSON.parse(options.body);
+    return {ok:true,json:async () => ({error:false})};
+  };
+  await change('megapixels',20);
+  window.fetch = originalFetch;
+  assert(account.megapixels === 20,'account preference');
+  await change('scope','device');
+  media.render(box,map,mapPost);
+  box.querySelector('.image-help').click();
+  assert(help.includes('above your limit of 20'),'custom help');
+  await change('megapixels',0);
+  media.render(box,prepared.body,prepared);
+  assert(box.querySelector('button'), 'manual preference');
+  const quoted = '<quote><img src="/manual.png"></quote>';
+  const manual = await prepare(convertMarkdownToHtml(prepTextForEditor(quoted)));
+  assert(manual.imageSizes[0] === null, 'manual mode skips quoted-image probes');
+  media.render(box,'<img src="/unknown.png">');
+  assert(box.querySelector('button'), 'zero overrides unknown');
+  media.avatar(avatar,'/avatar.png');
+  assert(!avatar.hasAttribute('src'), 'zero suppresses avatars');
+  await change('megapixels',0.5);
+  assert(document.querySelector('[name=megapixels]').value === '0.5','decimal threshold');
+  await change('megapixels',0.001);
+  const changed = '<img src="/changed.png">';
+  media.render(box,changed,{body:changed,imageSizes:[{width:1,height:1}]});
+  const hidden = box.querySelector('img');
+  assert(hidden.style.visibility === 'hidden','check size before display');
+  await loaded(hidden);
+  assert(!box.querySelector('img') && box.querySelector('.load-image').textContent.includes('40 x 30'),
+    'actual size over limit overrides claimed size');
+  box.querySelector('.load-image').click();
+  await loaded(box.querySelector('img'));
+  assert(!box.querySelector('.held-image'),'explicitly approved changed image');
+  box.replaceChildren(avatar);
+  media.avatar(avatar,'/avatar.png');
+  await loaded(avatar);
+  assert(avatar.hidden && !box.querySelector('button'),'quietly hide oversized avatar');
+  await change('megapixels',60);
+  media.configure('test',account);
+  media.render(box,map,mapPost);
+  assert(box.querySelector('img'), 'custom limit');
+  await change('scope','account');
+  assert(document.querySelector('[name=megapixels]').value === '20','restored account');
+
+  glo.threads = [{key:'recipient-key',thread:[],_id:'friend'}];
+  glo.activeThreadIndex = 0;
+  glo.keys = {pubKey:'sender-key'};
+  glo.settings = {isUsingHtmlEditorMode:true};
+  $('message-editor').value = '<img src="/private.png">';
+  loading = () => {};
+  const outgoing = await new Promise(resolve => {
+    encrypt = async (text, sender, recipient) => {
+      const decoded = media.unpackMessage({mediaVersion:1},text);
+      assert(decoded.body === small && decoded.imageSizes[0].width === 40 && decoded.imageSizes[0].height === 30, 'dimensions inside encryption');
+      return {encSenderText:'sender-ciphertext',encRecText:'recipient-ciphertext'};
+    };
+    ajaxCall = (path, method, data, callback) => {callback(null); resolve({path,data});};
+    submitMessage();
+  });
+  assert(outgoing.path === '/inbox' && !JSON.stringify(outgoing.data).includes('private.png'), 'message privacy');
+  await new Promise(resolve => setTimeout(resolve,0));
+  // Simulate the day changing after an already viewed thread moves down.
+  glo.activeThreadIndex = undefined;
+  glo.username = 'me';
+  glo.threadRef = {};
+  const conversation = (name,body) => ({_id:name,name,thread:[{date:'2025-01-01',body}]});
+  glo.threads = [conversation('Alice','first'), conversation('Bob','second')];
+  populateThreadlist();
+  openThread(0);
+  assert($('0-thread').textContent.includes('first'),'first conversation');
+  ajaxCall = (path,method,data,callback) => {
+    assert(path === '/getInbox','refresh inbox');
+    callback({threads:[conversation('Bob','new'),conversation('Alice','first')]});
+  };
+  performFrontEndSchlaupdate();
+  openThread(0);
+  assert($('thread-title').textContent === 'Bob' && $('0-thread').textContent.includes('new') &&
+    !$('0-thread').textContent.includes('first') && document.querySelectorAll('[id="0-thread"]').length === 1,
+    'reordered inbox');
+  closeThread();
+
+  // A hotkey during the probe or request cannot queue another save.
+  const prepareImage = media.prepare;
+  let finishProbe, finishSave, sent = 0;
+  media.prepare = () => new Promise(resolve => {finishProbe = resolve;});
+  ajaxCall = (path,method,data,callback) => { sent++; finishSave = callback; };
+  const update = updatePendingPost;
+  updatePendingPost = () => {};
+  $('post-editor').value = 'first version';
+  submitPost(false,false);
+  assert($('post-writer').inert, 'writer locked during measurement');
+  submitPost(false,true);
+  finishProbe({text:'first version',imageSizes:[]});
+  await new Promise(resolve => setTimeout(resolve,0));
+  submitPost(false,true);
+  assert(sent === 1 && $('post-writer').inert,'single save in flight');
+  finishSave({body:'first version'});
+  await new Promise(resolve => setTimeout(resolve,0));
+  assert(!$('post-writer').inert && sent === 1,'writer unlocked');
+  media.prepare = prepareImage;
+  $('post-editor').value = '<img src="/disallowed.png" class="extra">';
+  submitPost(false,true);
+  await new Promise(resolve => setTimeout(resolve,0));
+  assert(sent === 1 && !$('post-writer').inert && help, 'invalid submission unlocks without saving');
+  updatePendingPost = update;
+  const report = await new Promise(resolve => {
+    const send = window.fetch;
+    window.fetch = (url, options) => {
+      window.fetch = send;
+      resolve({url,body:JSON.parse(options.body)});
+      return Promise.resolve();
+    };
+    media.render(box,small,{post_id:'public',...smallPost});
+  });
+  assert(report.url === '/image-discrepancy' && report.body.width === 40 &&
+    report.body.height === 30 && report.body.index === 0 && report.body.post_id === 'public' &&
+    !JSON.stringify(report).includes('.png'), 'public discrepancy');
+  const retry = await prepare('<img src="/retry.png">');
+  assert(retry.imageSizes[0] === null && retry.body === '<img src="/retry.png">','failed marker');
+  const late = await new Promise(resolve => {
+    const send = window.fetch;
+    window.fetch = (url,options) => {
+      window.fetch = send;
+      resolve(JSON.parse(options.body));
+      return Promise.resolve();
+    };
+    const saved = retry.body;
+    media.render(box,prepTextForRender(saved,'draft').string,{...retry,preview:'draft'},$('draft-links'));
+    assert(!box.querySelector('img'), 'failed measurement held');
+    box.querySelector('.load-image').click();
+  });
+  assert(late.preview === 'draft' && late.width === 40,'preview recovery');
+  const tagText = 'my "quoted" tag';
+  const tags = formatTags({[tagText]:true});
+  assert(tags.querySelector('a').textContent === tagText && !tags.querySelector('[onclick]'),'tag link is text');
+  const oldDate = '2025-01-01';
+  const editReport = await new Promise(resolve => {
+    const send = window.fetch;
+    window.fetch = (url,options) => {
+      window.fetch = send;
+      resolve(JSON.parse(options.body));
+      return Promise.resolve();
+    };
+    box.replaceChildren(renderOnePost({date:oldDate,...retry,tags:{}},'preview-edit'));
+    box.querySelector('.load-image').click();
+  });
+  assert(editReport.preview === 'edit' && editReport.date === oldDate,'edit preview date');
+  media.render(box,retry.body,retry);
+  await new Promise(resolve => setTimeout(resolve,100));
+  assert(box.querySelector('.load-image'), 'draft approval forgotten');
+  for (const path of ['/missing.png','/webpage']) {
+    const bad = await prepare('<img src="'+path+'">');
+    media.render(box,bad.body,bad,$('draft-links'));
+    box.querySelector('.image-help.special').click();
+    assert(help.includes("We're not really sure"),'unknown help');
+    const held = box.querySelector('.held-image');
+    const top = held.getBoundingClientRect().top;
+    box.querySelector('.load-image').click();
+    assert(held.isConnected && held.offsetHeight === 200 && held.getBoundingClientRect().top === top, 'stable during load');
+    await new Promise(resolve => box.querySelector('img').addEventListener('error',resolve));
+    const broken = box.querySelector('.broken-image');
+    assert(broken.getBoundingClientRect().top === top && broken.offsetWidth === 200 && broken.offsetHeight === 200 && broken.querySelector('svg'),'broken box');
+  }
+  media.warnSubmission({body:retry.body.repeat(2),imageSizes:[null,null]},true);
+  assert(help.includes('an image') && help.includes('the link right') && help.match(/<a /g).length === 1,'singular warning');
+  box.innerHTML = help;
+  const warning = box.querySelector('.failed-image-links');
+  const link = warning.querySelector('a');
+  link.focus();
+  assert(warning.getBoundingClientRect().bottom - link.getBoundingClientRect().bottom >= 6, 'focus shadow has room');
+  media.warnSubmission({body:retry.body+retry.body.replace('/retry.png','/two.png')+prepared.body,imageSizes:[null,null,...prepared.imageSizes]},true);
+  assert(help.includes('some images') && help.includes('the links right') && help.match(/<a /g).length === 2,'plural warning');
+  $('post-editor').value = '<img src="/missing.png">';
+  for (const asDraft of [true,false]) {
+    help = null;
+    let saved = false;
+    await new Promise(resolve => {
+      ajaxCall = (path,method,data,callback) => {
+        assert(path === '/postPost' && data.imageSizes[0] === null && !data.body.includes('data-unmeasured') && !help,'save before warning');
+        callback(data);
+        setTimeout(resolve,0);
+      };
+      updatePendingPost = post => {saved = post.draft === asDraft && !help;};
+      submitPost(false,asDraft);
+    });
+    assert(saved && (asDraft ? !help : help.includes('href="/missing.png"')), 'publish warning only after save');
+  }
+  const editor = $('post-editor');
+  help = null;
+  insertLink('bad link','label',editor,'',0,0);
+  assert(editor.value === '<a href="bad link">label</a>' && !help,'insert without checking');
+  const badLink = editor.value;
+  const second = '<a href="bad<thing>">two</a>';
+  for (const [url,body] of [['/postPost',badLink],['/editOldPost',badLink+second]]) {
+    help = null;
+    let saved = false;
+    ajaxCall = (path,method,data,callback) => {
+      assert(!help && path === url && (data.body || data.text) === body,'warn only after saving');
+      callback({body});
+    };
+    await saveWithImages(url,url === '/postPost' ? {body} : {text:body},() => {saved = !help;});
+    assert(saved && help.startsWith('heads up,<br>your url'),'post-submission warning');
+    assert(body === badLink ? help.includes('does not seem to be a validly shaped link')
+      : help.includes('do not seem to be validly shaped links') && help.includes('bad&lt;thing&gt;'),'link warning count and escaping');
+    media.render(box,prepTextForRender(body,'test').string);
+    assert(!box.querySelector('a[href]') && box.textContent.includes('label'),'invalid link stays inert');
+  }
+  help = null;
+  media.warnSubmission({body:'<a href="/staff">staff</a><a href="example.org">example</a>'},true);
+  assert(!help,'valid links need no warning');
+  media.warnSubmission({body:badLink+retry.body,imageSizes:[null]},true);
+  assert(help.includes('bad link') && help.includes('retry.png'),'both warnings visible');
+  let submission;
+  ajaxCall = path => { submission = path; };
+  media.measure = async () => ({width:2001,height:1000});
+  await submitPic();
+  assert(!submission,'reject over two megapixels');
+  media.measure = async () => ({width:2000,height:1000});
+  await submitPic();
+  assert(submission === '/changePic','accept two megapixels');
+  sessionStorage.setItem('reload','1');
+  location.reload();
+  return new Promise(() => {});
+}
+test().catch(err=>String(err)+' '+err.stack).then(result=>fetch('/result',{method:'POST',body:result}));
+</script>

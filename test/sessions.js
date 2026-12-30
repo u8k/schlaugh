@@ -45,9 +45,10 @@ const realNow = Date.now;
 let now = Date.parse('2026-12-20T00:00:00Z');
 Date.now = () => now;
 
+const contentHeader = {'X-Schlaugh-Content-Version':require('../public/pool').contentVersion};
 async function request(path, cookie = '', data, target = server) {
   const response = await fetch('http://127.0.0.1:' + target.address().port + path, {
-    headers: {cookie, origin, 'Content-Type':'application/json'},
+    headers: {cookie, origin, ...contentHeader, 'Content-Type':'application/json'},
     method: data ? 'POST' : 'GET', body:JSON.stringify(data), signal:AbortSignal.timeout(5000)
   });
   const cookies = response.headers.getSetCookie();
@@ -70,14 +71,59 @@ async function page(cookie, expected) {
 function loadBrowser() {
   const vm = require('node:vm');
   const fs = require('node:fs');
-  const browser = {crypto, console, TextEncoder, TextDecoder, setTimeout, clearTimeout, AbortController,
+  const browser = {crypto, console, URL, TextEncoder, TextDecoder, setTimeout, clearTimeout, AbortController,
     Uint8Array, ArrayBuffer, atob, btoa, navigator:{userAgent:'test'}, addEventListener() {},
-    document:{getElementById:()=>({})}};
+    document:{getElementById:()=>({}), addEventListener() {}}};
   browser.window = browser.self = browser;
-  for (const name of ['openpgp.min','pool','main']) {
+  for (const name of ['openpgp.min','pool','media','main']) {
     vm.runInNewContext(fs.readFileSync(require.resolve('../public/'+name+'.js'),'utf8'),browser);
   }
   return browser;
+}
+
+async function testContentVersion(cookie, _id) {
+  const root = 'http://127.0.0.1:' + server.address().port;
+  const users = db.collection('users');
+  const before = await users.findOne({_id});
+  const draft = {key:'old-tab',asDraft:true,body:'unsaved writing',title:'',tags:''};
+  let warning;
+  for (const path of ['/~payload','/getPosts','/getInbox','/~pingPong','/login','/register',
+    '/keys','/postPost','/editOldPost','/inbox','/admin/getPost','/admin/getPostCache','/admin/user','/admin/users']) {
+    for (const version of [undefined,'obsolete']) {
+      const headers = {cookie, origin, 'Content-Type':'application/json'};
+      if (version) headers['X-Schlaugh-Content-Version'] = version;
+      const response = await fetch(root+path, {headers, ...(path === '/~payload' ? {} :
+        {method:'POST',body:JSON.stringify(draft)})});
+      assert.equal(response.status,200,path);
+      assert.equal(response.headers.get('cache-control'),'no-store');
+      const result = await response.json();
+      assert.deepEqual(Object.keys(result),['error'],path);
+      assert.match(result.error,/copy.*refresh/i);
+      warning = result.error;
+    }
+  }
+  assert.deepEqual(await users.findOne({_id}),before);
+
+  // Even a quiet background poll must show the warning and stop polling.
+  const browser = loadBrowser();
+  let alert, calls = 0;
+  browser.uiAlert = message => { alert = message; };
+  browser.XMLHttpRequest = class {
+    headers = {};
+    open() {}
+    setRequestHeader(key,value) { this.headers[key] = value; }
+    send() {
+      assert.equal(++calls,1);
+      assert.equal(this.headers['X-Schlaugh-Content-Version'],browser.pool.contentVersion);
+      this.readyState = 4;
+      this.status = 200;
+      this.responseText = JSON.stringify({error:warning});
+      this.onreadystatechange();
+    }
+  };
+  browser.pingPong(draft.key);
+  assert.equal(alert,warning);
+  console.log('Passed stale tab content, draft and polling checks');
 }
 
 async function testPrivacyButton() {
@@ -281,7 +327,33 @@ async function testBounds(cookie, _id) {
   const posts = Object.fromEntries(postList.map(({date}) => [date,[{post_id:date,body:date,tags:{}}]]));
   try {
     await users.updateOne({_id}, {$set:{posts,postList,isAdmin:true,savedTags:[],following:[_id]}});
-    await request('/setPostsPerPage',cookie,{number:50});
+    const prefs = {megapixels:0};
+    // Force the preference save to land just before the page size write.
+    const update = Collection.prototype.updateOne;
+    let interleaved = false;
+    try {
+      Collection.prototype.updateOne = async function(query, change, ...args) {
+        if (!interleaved && this.collectionName === 'users' && _id.equals(query._id)) {
+          interleaved = true;
+          await request('/image-settings',cookie,prefs);
+        }
+        return update.call(this,query,change,...args);
+      };
+      await request('/setPostsPerPage',cookie,{number:50});
+    } finally {
+      Collection.prototype.updateOne = update;
+    }
+    assert(interleaved);
+    await Promise.all([
+      request('/toggleSetting',cookie,{setting:'newPostsToTheLeft'}),
+      request('/setReminder',cookie,{setting:'notifiedAboutCookie',days:2}),
+      request('/saveAppearance',cookie,{colors:{text:'#123456'},preset:'custom'})
+    ]);
+    const settings = (await users.findOne({_id})).settings;
+    assert.equal(settings.colors.text,'#123456');
+    assert.equal(settings.notifiedAboutCookie,today(-2));
+    assert.equal(settings.newPostsToTheLeft,!original.settings.newPostsToTheLeft);
+    assert.deepEqual((await users.findOne({_id})).settings.imagePreferences,prefs);
     assert.equal((await users.findOne({_id})).settings.postsPerPage,23);
     const read = async data => (await request('/getPosts',cookie,data)).json;
     const first = await read({postCode:'TFFT',author:String(_id),page:1,postsPerPage:50});
@@ -319,6 +391,34 @@ async function testBounds(cookie, _id) {
   }
 }
 
+async function testMessageMedia(cookie, _id) {
+  const users = db.collection('users');
+  const original = await users.findOne({_id});
+  const {insertedId:peer} = await users.insertOne({username:'mediaPeer',keyPublic:'peer'});
+  try {
+    await users.updateOne({_id}, {$set:{keyPublic:'sender'}});
+    const send = text => request('/inbox',cookie,{recipient:String(peer),
+      encSenderText:text,encRecText:text,mediaVersion:0,legacyImages:true});
+    await send('ciphertext');
+    for (const [id,other] of [[_id,peer],[peer,_id]]) {
+      const message = (await users.findOne({_id:id})).inbox.threads[other].thread[0];
+      assert.equal(message.mediaVersion,1);
+      assert.equal(message.legacyImages,undefined);
+      await users.updateOne({_id:id},{$unset:{['inbox.threads.'+other+'.thread.0.mediaVersion']:''}});
+    }
+    await send('edited');
+    for (const [id,other] of [[_id,peer],[peer,_id]]) {
+      const messages = (await users.findOne({_id:id})).inbox.threads[other].thread;
+      assert.equal(messages.length,1);
+      assert.equal(messages[0].body,'edited');
+      assert.equal(messages[0].mediaVersion,1);
+    }
+  } finally {
+    await users.replaceOne({_id},original);
+    await users.deleteOne({_id:peer});
+  }
+}
+
 async function testPostPrivacy(cookie, _id) {
   const pool = require('../public/pool');
   const today = pool.getCurDate;
@@ -333,21 +433,60 @@ async function testPostPrivacy(cookie, _id) {
   const toggle = (i,flag) => request('/makePostPrivate', cookie, {
     postData:{date:dates[i],post_id:'post'+i,private:flag}
   });
-  const read = async (date,viewer) => (await request('/getPosts',viewer,{postCode:'TFTF',author,date})).json;
+  const read = async (date,viewer) => (await request('/getPosts',viewer,{postCode:'TFTF',author,date,needAuthorInfo:true})).json;
   try {
+    const image = '<img src="https://example.invalid/map">';
+    const original = {width:400,height:200};
+    const large = {width:10000,height:5000};
+    const report = async (post_id, imageRevision, previous, size) => {
+      const result = await fetch('http://127.0.0.1:'+server.address().port+'/image-discrepancy', {
+        method:'POST', headers:{cookie,origin,'Content-Type':'application/json'},
+        body:JSON.stringify({post_id,index:0,imageRevision,previous,...size})
+      });
+      assert.equal(result.status,204);
+    };
+    for (const i of [0,1]) {
+      const date = dates[i], post_id = 'post'+i;
+      await db.collection('posts').insertOne({_id:post_id,date,authorID:_id});
+      const imageRevision = 'a'.repeat(32);
+      await users.updateOne({_id}, {$set:{['posts.'+date+'.0']:{...posts[date][0],
+        body:image,imageRevision,imageSizes:[original]}}});
+      await report(post_id,imageRevision,original,large);
+      const post = (await read(date,cookie)).posts[0];
+      assert.equal(post.body,image);
+      assert.deepEqual(post.imageSizes,[i === 0 ? original : large]);
+      if (i === 1) {
+        await report(post_id,imageRevision,original,original);
+        assert.deepEqual((await read(date,'')).posts[0].imageSizes,[large]);
+        await report(post_id,imageRevision,large,original);
+        assert.deepEqual((await read(date,'')).posts[0].imageSizes,[original]);
+        assert.equal((await users.findOne({_id})).posts[date][0].body,image);
+      }
+    }
+    const legacy = (await read(dates[3],'')).posts[0];
+    assert.equal(legacy.legacyImages,true);
+    await db.collection('posts').insertOne({_id:'post3',date:dates[3],authorID:_id});
+    await report('post3',legacy.imageRevision,null,original);
+    assert.deepEqual((await read(dates[3],'')).posts[0].imageSizes,[original]);
     for (const [i,date] of dates.entries()) {
       await request('/editOldPost',cookie,{date,post_id:'post'+i,text:'edited '+i,title:'new',tags:'',url:''});
     }
+    const bio = (await request('/editOldPost',cookie,{date:'bio',post_id:'bio',text:image,legacyImages:true})).json;
     await toggle(2,false);
     await toggle(3,true);
     // Simulate tomorrow, including an old queued edit with an obsolete visibility flag.
     await users.updateOne({_id}, {$set:{['pendingUpdates.updates.'+dates[0]+'.0.private']:false}});
     pool.getCurDate = (days=0) => today(days-1);
     assert.equal((await read(dates[0],'')).four04,true);
+    const published = (await read(dates[1],'')).authorInfo.bio;
+    assert.deepEqual(published,{body:image,imageSizes:[],imageRevision:bio.imageRevision});
     for (const [i,date] of dates.entries()) {
       const hidden = i === 0 || i === 3;
       const own = (await read(date,cookie)).posts[0];
       assert.equal(own.body,'edited '+i);
+      assert.equal(own.legacyImages,undefined);
+      assert.deepEqual(own.imageSizes,[]);
+      assert.equal(own.imageRevision.length,32);
       assert.equal(own.private,hidden);
       const guest = await read(date,'');
       if (hidden) assert.equal(guest.posts,undefined);
@@ -372,6 +511,48 @@ async function testConcurrentPrivacy(cookie, other, _id) {
   const tomorrow = today(-1);
   const users = db.collection('users');
   const updateOne = Collection.prototype.updateOne;
+  const draftData = {key:'test',asDraft:true,title:'',tags:''};
+  const text = '<img src="https://example.invalid/slow">';
+  const opaque = 'draft <img src="/pic" class="invalid">';
+  const direct = await request('/postPost',cookie,{...draftData,body:opaque,
+    imageRevision:'legacy',legacyImages:true});
+  assert.equal(direct.json.body,opaque);
+  assert.equal(direct.json.legacyImages,undefined);
+  assert.equal(direct.json.imageRevision.length,32);
+  assert.deepEqual(direct.json.imageSizes,[]);
+  for (const field of ['body','title','tags','url']) {
+    await assert.rejects(request('/postPost',cookie,{...draftData,body:text,[field]:{}}),/malformed request/);
+  }
+  const draft = await request('/postPost', cookie, {...draftData,body:text,
+    imageSizes:[{width:10000,height:5000,other:'ignored'}]});
+  assert.equal(draft.json.body,text);
+  assert.deepEqual(draft.json.imageSizes,[{width:10000,height:5000}]);
+  for (const preview of ['draft','scheduled','edit','bio']) {
+    const imageSizes = [{width:'invalid',height:2}];
+    const bio = preview === 'bio';
+    const save = () => preview === 'edit' || bio
+      ? request('/editOldPost',cookie,{date:bio?'bio':date,post_id:bio?'bio':'post0',text,title:'',tags:'',url:'',imageSizes})
+      : request('/postPost',cookie,{...draftData,body:text,asDraft:preview==='draft',imageSizes});
+    const previous = (await save()).json;
+    const current = (await save()).json;
+    assert.equal(current.body,text);
+    assert.deepEqual(current.imageSizes,[null]);
+    assert.notEqual(current.imageRevision,previous.imageRevision);
+    for (const imageRevision of [previous.imageRevision,current.imageRevision]) {
+      const result = await fetch('http://127.0.0.1:'+server.address().port+'/image-discrepancy', {
+        method:'POST', headers:{cookie,origin,'Content-Type':'application/json'},
+        body:JSON.stringify({preview,date:current.date,index:0,width:200,height:100,imageRevision})
+      });
+      assert.equal(result.status,204);
+      const user = await users.findOne({_id});
+      const saved = bio ? user.pendingUpdates.updates.bio : preview === 'edit' ? user.pendingUpdates.updates[date][0]
+        : preview === 'draft' ? user.drafts[0] : user.posts[tomorrow][0];
+      assert.equal(saved.body,text);
+      assert.deepEqual(saved.imageSizes,[imageRevision === current.imageRevision ? {width:200,height:100} : null]);
+    }
+  }
+  await request('/editOldPost',cookie,{date:'bio',post_id:'bio',text:''});
+  await request('/editOldPost',cookie,{date,post_id:'post0',text:''});
   const post = {key:'test',body:'new text',title:'title',tags:'',url:'scheduled'};
   let flag = false;
   async function save(data, path = '/postPost') {
@@ -541,6 +722,8 @@ async function run() {
     Collection.prototype.findOne = findOne;
   }
   const user = await db.collection('users').findOne({username:account.username});
+  await testContentVersion(first,user._id);
+  await testMessageMedia(first,user._id);
   await testPostPrivacy(first,user._id);
   await testConcurrentPrivacy(first,otherLogin,user._id);
   await testExport(first, user._id, otherLogin);
@@ -600,7 +783,7 @@ async function run() {
   await page(other, true);
   function poll(cookie, key) {
     return fetch('http://127.0.0.1:' + server.address().port + '/~pingPong', {
-      method:'POST', headers:{cookie, origin, 'Content-Type':'application/json'}, signal:AbortSignal.timeout(5000),
+      method:'POST', headers:{cookie, origin, ...contentHeader, 'Content-Type':'application/json'}, signal:AbortSignal.timeout(5000),
       body:JSON.stringify({key,editorOpenElsewhere:false})
     }).then(r => r.json());
   }

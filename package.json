@@ -21,9 +21,6 @@
     "express": "^4.15.3",
     "express-sslify": "^1.2.0",
     "mongodb": "^7.10.1",
-    "rss": "^1.2.2",
-    "axios": "^1.6.7",
-    "@aws-sdk/lib-dynamodb": "^3.53.0",
-    "@aws-sdk/client-dynamodb": "^3.53.0"
+    "rss": "^1.2.2"
   }
 }
