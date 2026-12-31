@@ -424,7 +424,7 @@ async function test() {
       callback({body});
     };
     await saveWithImages(url,url === '/postPost' ? {body} : {text:body},() => {saved = !help;});
-    assert(saved && help.startsWith('heads up,<br>your url'),'post-submission warning');
+    assert(saved && help.startsWith('heads up, your url'),'post-submission warning');
     assert(body === badLink ? help.includes('does not seem to be a validly shaped link')
       : help.includes('do not seem to be validly shaped links') && help.includes('bad&lt;thing&gt;'),'link warning count and escaping');
     media.render(box,prepTextForRender(body,'test').string);

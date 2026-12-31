@@ -575,8 +575,7 @@ async function getAdminAccount() {
   return db.collection('users').findOne({_id:getObjId(ref.authorID)}, {projection:{messageWatchIDs:1}});
 }
 
-async function notifyNewMessages(date) {
-  const admin = await getAdminAccount();
+async function notifyNewMessages(date, admin) {
   if (!admin?.messageWatchIDs?.length) return;
   // Pending and unread flags change on login. Match the actual delivery day
   // instead, and return only account names from MongoDB.
@@ -597,25 +596,42 @@ async function notifyNewMessages(date) {
   });
 }
 
-async function incrementStat(kind) {
-  const date = pool.getCurDate();
-  // Only the request that creates today's record runs the daily email checks.
-  try {
-    const result = await db.collection('stats').updateOne({_id:date}, {$inc:{[kind]:1}}, {upsert:true});
-    if (!result.upsertedCount) return;
-  } catch {
-    return sendError(null, null, 'Error incrementing daily stats');
-  }
-  notifyNewMessages(date).catch(() => sendError(null, null, 'Message notification failed for '+date));
-  const today = new Date();
-  const dayOfYear = Math.ceil((today - new Date(today.getFullYear(),0,1)) / 86400000);
-  if (dayOfYear % 7 === 0) {
-    sendResendEmail({
+// Claim each Schlaugh day once across dyno restarts. On first deployment
+// seed today's marker without repeating mail already handled by the old app.
+async function runDailyMail(date) {
+  const admin = await getAdminAccount();
+  if (!admin) throw new Error('Missing admin account');
+  const previous = await db.collection('users').findOneAndUpdate({
+    _id:admin._id, $or:[{mailDay:{$exists:false}}, {mailDay:{$lt:date}}]
+  }, {$set:{mailDay:date}}, {projection:{mailDay:1,messageWatchIDs:1}, returnDocument:'before'});
+  if (!previous?.mailDay) return;
+
+  const dayOfYear = 1 + (Date.parse(date) - Date.UTC(Number(date.slice(0,4)), 0, 1)) / dayMs;
+  await Promise.all([
+    notifyNewMessages(date, previous).catch(() => console.error('Message notification failed for '+date)),
+    dayOfYear % 7 === 0 && sendResendEmail({
       ...staffMail,
       subject:'day '+dayOfYear,
       html:'beep boop email is still working\n\n<3'
-    }).catch(() => sendError(null, null, 'Weekly email failed for '+date));
+    }).catch(() => console.error('Weekly email failed for '+date))
+  ]);
+}
+
+function startDailyMail() {
+  let checkedDay;
+  async function check() {
+    const date = pool.getCurDate();
+    if (checkedDay === date) return;
+    checkedDay = date;
+    try {
+      await runDailyMail(date);
+    } catch {
+      checkedDay = undefined;
+      console.error('Daily mail check failed for '+date);
+    }
   }
+  check();
+  setInterval(check, 60000).unref();
 }
 
 var createPost = function (req, res, errMsg, authorID, callback, date) {    //creates a postID and ref in the postDB
@@ -963,24 +979,8 @@ var validatePostURL = function (user, date, string) {
 }
 
 var sendError = function (req, res, errMsg) {
-  // req and res are optional. if no req, then no user is associated w/ the error. if no res, then no response to the client about it
-  // log it
-  var newErrorLog = {
-    error: errMsg,
-    creationTime: new Date(),
-  }
-  if (req && req.session && req.session.user && req.session.user._id) {
-    newErrorLog.user = req.session.user._id;
-  }
-
   console.log('-----------',errMsg);
 
-  dbCreateOne(req, res, null, 'errorLogs', newErrorLog, function () {
-    // do nothing, don't report an error if reporting the error doesn't work, because loop
-    // the "null" entry for the errMsg is also so that send Error isn't called again
-  });
-
-  //
   if (res) {  // so we can NOT notify the FE about an error, but still log it above
     errMsg = "ERROR! SORRY! Please screenshot this and note all details of the situation and tell staff. SORRY<br><br>" + errMsg;
     if (!res.headersSent) {
@@ -1290,14 +1290,6 @@ var dbReadOneByID = function (req, res, errMsg, collection, _id, projection, cal
   .then(document => {
     cancelDbTimer(dbTimer, () => {
       if (callback) { callback(document); }
-      //
-      if (document && collection !== 'dbStats') {
-        var size = BSON.calculateObjectSize(document);
-        if (size) {
-          size = Math.ceil(size/4000);
-          incrementDbStat('read', size);
-        }
-      }
     })
   })
   .catch(err => {
@@ -1325,14 +1317,6 @@ var dbReadMany = function (req, res, errMsg, collection, idList, projection, cal
       if (callback) {
         callback(docs);
       }
-      //
-      if (docs) {
-        var size = BSON.calculateObjectSize(docs);
-        if (size) {
-          size = Math.ceil(size/4000);
-          incrementDbStat('read', size)
-        }
-      }
     });
   })
   .catch(err => {
@@ -1354,14 +1338,6 @@ var dbCreateOne = function (req, res, errMsg, collection, object, callback) {
   .then(document => {
     cancelDbTimer(dbTimer, () => {
       if (callback) { callback(document.insertedId); }
-      //
-      if (document && object && collection !== 'dbStats') {
-        var size = BSON.calculateObjectSize(object);
-        if (size) {
-          size = Math.ceil(size/1000);
-          incrementDbStat('write', size)
-        }
-      }
     })
   })
   .catch(err => {
@@ -1399,14 +1375,6 @@ var dbUpdateByID = function (req, res, errMsg, collection, _id, update, callback
         }
       } else {
         if (callback) { callback(); }
-        //
-        if (collection !== 'dbStats') {
-          var size = BSON.calculateObjectSize(update.$set && Object.keys(update).length === 1 ? update.$set : update);
-          if (size) {
-            size = Math.ceil(size/1000);
-            incrementDbStat('write', size)
-          }
-        }
       }
     });
   })
@@ -1430,8 +1398,6 @@ var dbDeleteByID = function (req, res, errMsg, collection, _id, callback) {
   .then(result => {
     cancelDbTimer(dbTimer, () => {
       if (callback) { callback(); }
-      //
-      incrementDbStat('write', 1);
     })
   })
   .catch(err => {
@@ -1439,44 +1405,6 @@ var dbDeleteByID = function (req, res, errMsg, collection, _id, callback) {
       if (res) {return sendError(req, res, errMsg+err);}
       else if (callback) {return callback({error:err});}
     })
-  });
-}
-
-// 
-var incrementDbStat = function (kind, amount) {
-  var date = pool.getCurDate();
-  var errMsg = "error incrementing dbStat, on read<br><br>";
-  dbReadOneByID(null, null, errMsg, 'dbStats', date, null, (stat) => {
-    if (stat && stat.error) {
-      // do not try to log an err to the DB about being unable to access the DB...
-      return;
-      // return sendError(null, null, errMsg+stat.error);
-    }
-    // does statBucket already exist for day?
-    if (!stat) {
-      var bucket = {_id: date,}
-      bucket[kind] = amount;
-      
-      var errMsg = "error incrementing dbStat, on create<br><br>";
-      dbCreateOne(null, null, errMsg, 'dbStats', bucket, (result) => {
-        if (result && result.error) {return sendError(null, null, errMsg+result.error);}
-        return;
-      });
-
-    } else {
-      if (stat[kind]) { 
-        stat[kind] += amount;
-      } else {
-        stat[kind] = amount;
-      }
-      
-      var errMsg = "error incrementing dbStat, on update<br><br>";
-      dbWriteByID(null, null, errMsg, 'dbStats', date, stat, (doc) => {
-        if (doc && doc.error) {return sendError(null, null, errMsg+doc.error);}
-        return;
-      });
-
-    }
   });
 }
 
@@ -1637,14 +1565,6 @@ app.post('/admin/getPostCache', function(req, res) {
   });
 });
 
-app.post('/admin/errorLogs', function(req, res) {
-  adminGate(req, res, function () {
-    dbReadMany(req, res, 'errorLogs errMsg', 'errorLogs', null, {}, function (logs) {
-      return res.send(logs);
-    });
-  });
-});
-
 app.post('/admin/users', function(req, res) {
   adminGate(req, res, function () {
     var props = ['_id', 'username'];
@@ -1661,14 +1581,6 @@ app.post('/admin/userUrls', function(req, res) {
   adminGate(req, res, function () {
     dbReadMany(req, res, 'userUrls errMsg', 'userUrls', null, null, function (userUrls) {
       return res.send(userUrls);
-    });
-  });
-});
-
-app.post('/admin/stats', function(req, res) {
-  adminGate(req, res, function () {
-    dbReadMany(req, res, 'stats errMsg', 'stats', null, null, function (stats) {
-      return res.send(stats);
     });
   });
 });
@@ -1693,14 +1605,6 @@ app.post('/admin/user', function(req, res) {
         return res.send(user);
       });
     }
-  });
-});
-
-app.post('/admin/getDbStats', function(req, res) {
-  adminGate(req, res, function () {
-    dbReadMany(req, res, 'dbStats errMsg', 'dbStats', null, null, function (stats) {
-      return res.send(stats);
-    });
   });
 });
 
@@ -2166,7 +2070,6 @@ app.post('/~setSchlaunquerBookmark', function(req, res) {
 app.get('/', function(req, res) {
   var data = {panel:"posts"};
   if (!req.session.user) {
-    incrementStat("rawLoads");
     data.allowIndexing = true;
   }
   renderLayout(req, res, data);
@@ -3197,7 +3100,6 @@ app.post('/register', function(req, res) {
               _id: newID,
             };
             writeToUser(req, res, errMsg, setValue, function () {
-              incrementStat("signUps");
               // "sign in" the user
               startSession(req, newID);
               return res.send({error:false, needKeys:true, newUser: true,
@@ -3270,7 +3172,6 @@ app.post('/login', function(req, res) {
           } else { // this is an actual login
             startSession(req, user._id, user.sessionVersion);
             if (!req.body.fromPopUp) {        // is this NOT a login from the popup prompt?
-              incrementStat("logIns");
             }
             getPayload(req, res, function (payload) {
               if (!payload) {return sendError(req, res, errMsg+"failure to retrieve payload");}
@@ -4413,9 +4314,9 @@ app.get('/:author', function(req, res) {
 ///////////
 app.set('port', (process.env.PORT || 3000));
 // Start Server
-app.listen(app.get('port'), function(){
-  //
-});
+app.listen(app.get('port'));
+if (devMode) module.exports = {runDailyMail};
+else startDailyMail();
 
 // If the Node process ends, close the DB connection
 process.on('SIGINT', function() {

@@ -193,32 +193,6 @@ var getPostCache = function () {
   });
 }
 
-var getErrorLogs = function () {
-  ajaxCall('/admin/errorLogs', 'POST', {}, function(json) {
-    console.log(json);
-  });
-}
-
-var getDbStats = function () {
-  ajaxCall('/admin/getDbStats', 'POST', {}, function(json) {
-    var readUnits = 0;
-    var writeUnits = 0;
-    for (var i = 0; i < Math.min(32, json.length); i++) {
-      readUnits += (json[(json.length - 1) - i].read || 0);
-      writeUnits += json[(json.length - 1) - i].write;
-    }
-    console.log("since " +json[(json.length) - i]._id + "(inclusive):\n readUnits: "+readUnits+"\n writeUnits: "+writeUnits);
-  });
-}
-
-var getStats = function () {
-  ajaxCall('/admin/stats', 'POST', {}, function(json) {
-    console.log(json);
-    var latest = json[json.length-1];
-    console.log(latest._id +": "+ String(latest.signUps) +" of "+ String(latest.rawLoads-latest.logIns))
-  });
-}
-
 var getUserUrls = function () {
   ajaxCall('/admin/userUrls', 'POST', {}, function(json) {
     console.log(json);

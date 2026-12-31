@@ -35,7 +35,7 @@ express.application.listen = function() {
 };
 const originalDb = MongoClient.prototype.db;
 MongoClient.prototype.db = () => db;
-require('../server');
+const {runDailyMail} = require('../server');
 MongoClient.prototype.db = originalDb;
 express.application.listen = listen;
 
@@ -646,43 +646,37 @@ async function testEmail(cookie, _id) {
   assert.equal((await watch(ids[0])).json.added,false);
   assert.equal((await users.findOne({_id:admin})).messageWatchIDs.length,4);
   const summaries = () => mail.filter(m => m.subject.startsWith('New schlaugh messages'));
-  try {
-    pool.getCurDate = (days=0) => today(days-3);
-    await Promise.all([request('/'),request('/'),request('/')]);
-    const stats = db.collection('stats');
-    for (let i=0; i<100; i++) {
-      if (summaries().length && await stats.findOne({_id:date,rawLoads:3})) break;
-      await new Promise(r => setTimeout(r,20));
-    }
-    assert.equal(summaries().length,1);
-    const [summary] = summaries();
-    assert.equal(summary.to,'staff@schlaugh.com');
-    assert.equal(summary.text,'New messages arrived for these accounts:\n\nother\nstaff');
-    assert.equal(summary.html,undefined);
-    assert.equal((await stats.findOne({_id:date})).rawLoads,3);
+  await runDailyMail(today());
+  assert.equal(summaries().length,0);
+  await Promise.all([runDailyMail(date),runDailyMail(date),runDailyMail(date)]);
+  await runDailyMail(date);
+  assert.equal(summaries().length,1);
+  const [summary] = summaries();
+  assert.equal(summary.to,'staff@schlaugh.com');
+  assert.equal(summary.text,'New messages arrived for these accounts:\n\nother\nstaff');
+  assert.equal(summary.html,undefined);
 
-    // Only the previously quiet account has an incoming message the next day.
-    pool.getCurDate = (days=0) => today(days-4);
-    mailFailure = 'reject';
-    await request('/');
-    const errors = db.collection('errorLogs');
-    const query = {error:'Message notification failed for '+today(-4)};
-    for (let i=0; i<100 && !await errors.findOne(query); i++) await new Promise(r => setTimeout(r,20));
-    assert(await errors.findOne(query));
+  // Only the previously quiet account has an incoming message the next day.
+  mailFailure = 'reject';
+  try {
+    await runDailyMail(today(-4));
+    await runDailyMail(today(-4));
     assert.equal(summaries().length,2);
     assert.equal(summaries()[1].text,'New messages arrived for these accounts:\n\nquiet');
   } finally {
     mailFailure = null;
-    pool.getCurDate = today;
   }
+  const before = mail.length;
+  await runDailyMail('2099-01-06');
+  await runDailyMail('2099-01-07');
+  await runDailyMail('2099-01-07');
+  assert.deepEqual(mail.slice(before).map(m => m.subject),['day 7']);
   console.log('Passed Resend failures, recovery, admin watch list and daily message summary checks');
 }
 
 async function run() {
   await client.connect();
   await testPostFormat();
-  // Avoid concurrent first-use creation of the unrelated daily stats record.
-  await db.collection('dbStats').insertMany([0,-1,-2].map(d => ({_id:require('../public/pool').getCurDate(d)})));
   await testHeaders();
   await testPrivacyButton();
   await page('', false);
