@@ -3171,8 +3171,6 @@ app.post('/login', function(req, res) {
             }
           } else { // this is an actual login
             startSession(req, user._id, user.sessionVersion);
-            if (!req.body.fromPopUp) {        // is this NOT a login from the popup prompt?
-            }
             getPayload(req, res, function (payload) {
               if (!payload) {return sendError(req, res, errMsg+"failure to retrieve payload");}
               return res.send({error:false, payload:payload});

@@ -760,7 +760,6 @@ var passPromptSubmit = function () {  // from the prompt box an a user/post page
     callback: function(data) {
       if (data === null) {return;}
       else {
-        data.fromPopUp = true;
         signIn('/login', data, function (resp) {
           if (glo.postPanelStatus) {
             fetchPosts(true);
