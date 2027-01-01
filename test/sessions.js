@@ -35,7 +35,7 @@ express.application.listen = function() {
 };
 const originalDb = MongoClient.prototype.db;
 MongoClient.prototype.db = () => db;
-const {runDailyMail} = require('../server');
+const {runDailyMail, scheduleDailyMail} = require('../server');
 MongoClient.prototype.db = originalDb;
 express.application.listen = listen;
 
@@ -413,6 +413,19 @@ async function testMessageMedia(cookie, _id) {
       assert.equal(messages[0].body,'edited');
       assert.equal(messages[0].mediaVersion,1);
     }
+    const cancel = () => request('/inbox',cookie,{recipient:String(peer),
+      remove:true,encSenderText:'',encRecText:''});
+    await cancel();
+    await cancel();
+    const bodies = async (id,other) =>
+      (await users.findOne({_id:id})).inbox.threads[other].thread.map(m=>m.body);
+    await users.updateOne({_id:peer},{$set:{keyPublic:'replacement'}});
+    assert.equal((await send('stale')).json.reKey,'replacement');
+    assert.deepEqual(await bodies(_id,peer),[]);
+    assert.deepEqual(await bodies(peer,_id),[]);
+    assert.equal((await send('retry')).json.reKey,false);
+    assert.deepEqual(await bodies(_id,peer),['retry']);
+    assert.deepEqual(await bodies(peer,_id),['retry']);
   } finally {
     await users.replaceOne({_id},original);
     await users.deleteOne({_id:peer});
@@ -646,7 +659,32 @@ async function testEmail(cookie, _id) {
   assert.equal((await watch(ids[0])).json.added,false);
   assert.equal((await users.findOne({_id:admin})).messageWatchIDs.length,4);
   const summaries = () => mail.filter(m => m.subject.startsWith('New schlaugh messages'));
-  await runDailyMail(today());
+  // Check startup and the two-minute grace period after the schlaupdate.
+  const originalTimeout = global.setTimeout;
+  const originalNow = Date.now;
+  const timers = [];
+  try {
+    global.setTimeout = (fn, delay, ...args) => {
+      if (fn !== scheduleDailyMail) return originalTimeout(fn, delay, ...args);
+      timers.push(delay);
+      return {unref() {}};
+    };
+    pool.getCurDate = () => '2026-01-01';
+    Date.now = () => Date.parse('2026-01-02T08:59:59Z');
+    await scheduleDailyMail();
+    pool.getCurDate = () => '2026-01-02';
+    Date.now = () => Date.parse('2026-01-02T09:01:00Z');
+    await scheduleDailyMail();
+    assert.equal((await users.findOne({_id:admin})).mailDay,'2026-01-01');
+    Date.now = () => Date.parse('2026-01-02T09:02:00Z');
+    await scheduleDailyMail();
+    assert.equal((await users.findOne({_id:admin})).mailDay,'2026-01-02');
+    assert.deepEqual(timers,[121000,60000,day]);
+  } finally {
+    global.setTimeout = originalTimeout;
+    Date.now = originalNow;
+    pool.getCurDate = today;
+  }
   assert.equal(summaries().length,0);
   await Promise.all([runDailyMail(date),runDailyMail(date),runDailyMail(date)]);
   await runDailyMail(date);

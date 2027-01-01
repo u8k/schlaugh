@@ -617,21 +617,23 @@ async function runDailyMail(date) {
   ]);
 }
 
-function startDailyMail() {
-  let checkedDay;
-  async function check() {
-    const date = pool.getCurDate();
-    if (checkedDay === date) return;
-    checkedDay = date;
-    try {
-      await runDailyMail(date);
-    } catch {
-      checkedDay = undefined;
-      console.error('Daily mail check failed for '+date);
-    }
+async function scheduleDailyMail() {
+  const date = pool.getCurDate();
+  // Wait two minutes after the schlaupdate, including on a dyno restart.
+  const due = Date.parse(date + 'T09:02:00Z');
+  const remaining = due - Date.now();
+  if (remaining > 0) {
+    setTimeout(scheduleDailyMail, remaining).unref();
+    return;
   }
-  check();
-  setInterval(check, 60000).unref();
+  try {
+    await runDailyMail(date);
+  } catch {
+    console.error('Daily mail check failed for '+date);
+    setTimeout(scheduleDailyMail, 60000).unref();
+    return;
+  }
+  setTimeout(scheduleDailyMail, Math.max(0, due + dayMs - Date.now())).unref();
 }
 
 var createPost = function (req, res, errMsg, authorID, callback, date) {    //creates a postID and ref in the postDB
@@ -2606,7 +2608,12 @@ app.post('/inbox', function(req, res) {
       if (!recipient.keyPublic) {return sendError(req, res, errMsg+"missing recipient key<br><br>"+recipient.keyPublic);}
       var tmrw = pool.getCurDate(-1);
       var overwrite = false;
-      var noReKey = true;
+      // A repeated cancellation must not create a new empty message or thread.
+      if (req.body.remove &&
+          checkLastTwoMessages(sender.inbox?.threads?.[recipient._id]?.thread, tmrw, false) === false &&
+          checkLastTwoMessages(recipient.inbox?.threads?.[sender._id]?.thread, tmrw, true) === false) {
+        return res.send({error:false, reKey:false});
+      }
       // update the sender's end first
       var inboxTemplate = genInboxTemplate();
       checkObjForProp(sender, 'inbox', inboxTemplate);
@@ -2626,9 +2633,8 @@ app.post('/inbox', function(req, res) {
         // check/update the key
         if (!sender.inbox.threads[recipient._id].key || sender.inbox.threads[recipient._id].key !== recipient.keyPublic) {
           // key is OLD AND BAD, head back to FE w/ new Key to re-encrypt
-          noReKey = false;
           sender.inbox.threads[recipient._id].key = recipient.keyPublic;
-          writeToUser(req, res, errMsg, sender, function () {
+          return writeToUser(req, res, errMsg, sender, function () {
             return res.send({error:false, reKey:recipient.keyPublic});
           });
         } else {
@@ -2658,7 +2664,7 @@ app.post('/inbox', function(req, res) {
           }
         }
       }
-      if (!overwrite) { //no message to overwrite, so push new message
+      if (!overwrite && !req.body.remove) { //no message to overwrite, so push new message
         sender.inbox.threads[recipient._id].thread.push({
           inbound: false,
           date: tmrw,
@@ -2666,7 +2672,9 @@ app.post('/inbox', function(req, res) {
         });
       }
 
-      if (noReKey) {
+      {
+        // The other copy may be absent after a partial write.
+        overwrite = false;
         // AND AGAIN: now update the symetric data on the recipient's side
         if (!checkObjForProp(recipient, 'inbox', inboxTemplate)) {
           bumpThreadList(recipient.inbox);
@@ -2702,7 +2710,7 @@ app.post('/inbox', function(req, res) {
             recipient.inbox.threads[sender._id].image = senderPic;
           }
         }
-        if (!overwrite) { //no message to overwrite, so push new message
+        if (!overwrite && !req.body.remove) { //no message to overwrite, so push new message
           recipient.inbox.threads[sender._id].thread.push({
             inbound: true,
             date: tmrw,
@@ -4313,8 +4321,8 @@ app.get('/:author', function(req, res) {
 app.set('port', (process.env.PORT || 3000));
 // Start Server
 app.listen(app.get('port'));
-if (devMode) module.exports = {runDailyMail};
-else startDailyMail();
+if (devMode) module.exports = {runDailyMail, scheduleDailyMail};
+else scheduleDailyMail();
 
 // If the Node process ends, close the DB connection
 process.on('SIGINT', function() {
